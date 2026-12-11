@@ -53,8 +53,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential ccache cmake libffi-dev libltdl-dev libssl-dev \
-            libtool automake autoconf pkg-config zlib1g-dev unzip zip
-          python -m pip install --upgrade pip buildozer cython==0.29.36
+            libtool automake autoconf pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev \
+            libtinfo5 unzip zip
+          python -m pip install --upgrade pip buildozer==1.5.0 cython==0.29.36
       - name: Build APK
         working-directory: android
         run: buildozer android debug
