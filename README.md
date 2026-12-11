@@ -1,0 +1,46 @@
+# Notering
+
+Notering is a peer-to-peer notes app. It includes a compact dark desktop GUI, a keyboard-driven TUI, and a touch-friendly Android interface. Notes are stored locally in SQLite, use ISO 8601 UTC timestamps, and sync directly over TCP. UI text uses a monospace font.
+
+## Platforms
+
+- **Linux:** `dist/Notering` is the one-file executable built for x86_64 Linux. The desktop launcher uses this binary.
+- **Windows:** download the `Notering-Windows-x64` artifact from the latest successful [Actions build](https://github.com/zmata535-dev/Notering/actions). It contains `Notering.exe`.
+- **Android:** download `Notering-Android-APK` from the latest successful [Actions build](https://github.com/zmata535-dev/Notering/actions) and install the APK. Android allows local network access while Notering is open.
+
+The Windows and Android builds are produced by GitHub Actions on pushes to `main`, version tags, or manual workflow runs.
+
+## Run from Python
+
+Python 3.10 or newer is required for desktop and terminal use. The GUI uses Tkinter and the terminal interface uses curses.
+
+```sh
+python3 notering.py
+python3 notering.py --tui
+```
+
+Android uses the Kivy interface in `notering_android.py`; `android/buildozer.spec` describes its APK build.
+
+## Peer sync
+
+Notering listens on TCP port `47473`. Use **Connect peer** in the GUI or Android app, or pass a peer address in the terminal:
+
+```sh
+python3 notering.py --peer 192.168.1.42:47473
+python3 notering.py --tui --peer 192.168.1.42:47473
+```
+
+Both devices must be able to reach each other over TCP. Allow inbound port `47473` in the host firewall or choose another port with `--listen`; connect to custom ports with `host:port`. This is direct peer sync and does not use a relay service. Android may pause sync while the app is backgrounded.
+
+Each install stores its database locally. On desktop the path is `~/.local/share/notering/notes.sqlite3`; set `NOTERING_DB` to choose another path. Android uses its app data directory. Conflicting edits use the latest UTC timestamp, and deletions sync as tombstones.
+
+## Build
+
+Linux or Windows desktop executable:
+
+```sh
+python -m pip install pyinstaller
+pyinstaller --onefile --name Notering notering.py
+```
+
+Windows builds require Windows; Android APK builds use Buildozer and the Android SDK/NDK. The included GitHub Actions workflow builds those versions automatically.

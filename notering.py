@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Notering: a small peer-to-peer notes app with GUI and terminal interfaces."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import socketserver
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+APP = "Notering"
+DB_PATH = Path(os.environ.get("NOTERING_DB", Path.home() / ".local/share/notering/notes.sqlite3"))
+BG, PANEL, FIELD, FG, MUTED, ACCENT = "#111318", "#191c23", "#222630", "#e7eaf0", "#8d96a8", "#abc7ff"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+class Store:
+    def __init__(self, path: Path = DB_PATH):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.RLock()
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS notes (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+                updated TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT '')""")
+
+    def all(self):
+        with self.lock:
+            return [dict(zip(("id", "title", "body", "updated", "deleted", "origin"), r))
+                    for r in self.db.execute("SELECT id,title,body,updated,deleted,origin FROM notes")]
+
+    def put(self, note):
+        if not all(k in note for k in ("id", "title", "body", "updated")): return False
+        with self.lock, self.db:
+            old = self.db.execute("SELECT updated FROM notes WHERE id=?", (note["id"],)).fetchone()
+            if old and old[0] >= note["updated"]: return False
+            self.db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?,?,?,?)",
+                (str(note["id"]), str(note["title"]), str(note["body"]), str(note["updated"]),
+                 int(note.get("deleted", 0)), str(note.get("origin", "peer"))))
+        return True
+
+    def create(self, title="Untitled"):
+        import uuid
+        note = dict(id=uuid.uuid4().hex, title=title, body="", updated=utc_now(), deleted=0,
+                    origin=socket.gethostname())
+        self.put(note)
+        return note
+
+
+class PeerServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    def __init__(self, addr, store, on_change):
+        self.store, self.on_change = store, on_change
+        super().__init__(addr, PeerHandler)
+
+
+class PeerHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            line = self.rfile.readline(8_000_001)
+            packet = json.loads(line)
+            changed = False
+            if packet.get("type") != "notering-sync" or packet.get("version") != 1: return
+            for item in packet.get("notes", [])[:10000]:
+                changed |= self.server.store.put(item)
+            response = json.dumps({"type": "notering-sync", "version": 1,
+                                   "notes": self.server.store.all()}, separators=(",", ":")).encode()+b"\n"
+            self.wfile.write(response)
+            if changed: self.server.on_change()
+        except (OSError, ValueError, TypeError):
+            return
+
+
+class Sync:
+    def __init__(self, store):
+        self.store = store
+        self.server = None
+        self.peers = set()
+        self.lock = threading.Lock()
+        self.on_change = lambda: None
+
+    def listen(self, host="0.0.0.0", port=47473):
+        if self.server: return self.server.server_address
+        self.server = PeerServer((host, port), self.store, self.on_change)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self.server.server_address
+
+    def connect(self, address, port=47473):
+        host = address
+        if ":" in address:
+            host, portstr = address.rsplit(":", 1)
+            port = int(portstr)
+        with self.lock: self.peers.add(f"{host}:{port}")
+        threading.Thread(target=self._sync, args=(host, port), daemon=True).start()
+
+    def _sync(self, host, port):
+        try:
+            with socket.create_connection((host, port), timeout=3) as s:
+                s.settimeout(3)
+                payload = json.dumps({"type":"notering-sync", "version":1,
+                                      "notes":self.store.all()}, separators=(",", ":")).encode()+b"\n"
+                s.sendall(payload)
+                stream = s.makefile("rb")
+                packet = json.loads(stream.readline(8_000_001))
+                changed = False
+                for item in packet.get("notes", []): changed |= self.store.put(item)
+                if changed: self.on_change()
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def broadcast(self):
+        with self.lock: peers = list(self.peers)
+        for peer in peers:
+            host, port = peer.rsplit(":", 1)
+            threading.Thread(target=self._sync, args=(host, int(port)), daemon=True).start()
+
+
+class Gui:
+    def __init__(self, store, sync):
+        import tkinter as tk
+        self.store, self.sync = store, sync
+        self.root = tk.Tk()
+        self.root.title("Notering")
+        self.root.geometry("980x660")
+        self.root.minsize(720, 480)
+        self.root.configure(bg=BG)
+        self.root.option_add("*Font", ("monospace", 10))
+        self.selected = None
+        self.saving = None
+        self._layout()
+        self.sync.on_change = lambda: self.root.after(0, self.refresh)
+        self.refresh()
+
+    def _layout(self):
+        header = tk.Frame(self.root, bg=PANEL, padx=18, pady=14); header.pack(fill="x")
+        tk.Label(header, text="Notering", bg=PANEL, fg=FG, font=("monospace", 16, "bold")).pack(side="left")
+        tk.Label(header, text="ONLINE NOTES · UTC", bg=PANEL, fg=MUTED).pack(side="left", padx=18)
+        tk.Button(header, text="+ New", command=self.new, bg=ACCENT, fg=BG, relief="flat", padx=12).pack(side="right")
+        tk.Button(header, text="Connect peer", command=self.connect, bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
+        body = tk.Frame(self.root, bg=BG); body.pack(fill="both", expand=True, padx=16, pady=16)
+        self.sidebar = tk.Frame(body, bg=PANEL, width=260); self.sidebar.pack(side="left", fill="y"); self.sidebar.pack_propagate(False)
+        self.listing = tk.Frame(self.sidebar, bg=PANEL); self.listing.pack(fill="both", expand=True, padx=8, pady=8)
+        self.editor = tk.Frame(body, bg=PANEL); self.editor.pack(side="left", fill="both", expand=True, padx=(12,0))
+        self.title = tk.Entry(self.editor, bg=FIELD, fg=FG, insertbackground=FG, relief="flat", font=("monospace", 15), borderwidth=0)
+        self.title.pack(fill="x", padx=18, pady=(18,10), ipady=10)
+        self.title.bind("<KeyRelease>", self.schedule_save)
+        self.text = tk.Text(self.editor, bg=FIELD, fg=FG, insertbackground=FG, selectbackground="#3b4b68", relief="flat", wrap="word", undo=True, padx=14, pady=14, font=("monospace", 11))
+        self.text.pack(fill="both", expand=True, padx=18, pady=(0,10)); self.text.bind("<KeyRelease>", self.schedule_save)
+        footer = tk.Frame(self.editor, bg=PANEL); footer.pack(fill="x", padx=18, pady=(0,14))
+        self.timestamp = tk.Label(footer, text="", bg=PANEL, fg=MUTED); self.timestamp.pack(side="left")
+        tk.Button(footer, text="Delete", command=self.delete, bg=FIELD, fg=MUTED, relief="flat").pack(side="right")
+        self.status = tk.Label(self.root, text="●  Local · share your address to sync", bg=BG, fg=MUTED, anchor="w", padx=18, pady=8); self.status.pack(fill="x")
+
+    def refresh(self):
+        notes = sorted((n for n in self.store.all() if not n["deleted"]), key=lambda n:n["updated"], reverse=True)
+        for w in self.listing.winfo_children(): w.destroy()
+        for n in notes:
+            active = self.selected == n["id"]
+            btn = tk.Button(self.listing, text=(n["title"] or "Untitled")+"\n"+n["updated"].replace("T", " ")[:16]+" UTC", anchor="w", justify="left", command=lambda x=n:self.select(x), bg=FIELD if active else PANEL, fg=FG if active else MUTED, relief="flat", padx=12, pady=10)
+            btn.pack(fill="x", pady=2)
+        if self.selected and not any(n["id"] == self.selected for n in notes): self.selected = None
+        if not self.selected and notes: self.select(notes[0], refresh=False)
+        if not self.sync.server:
+            try:
+                host, port = self.sync.listen()
+                self.status.config(text=f"●  Listening on {socket.gethostbyname(socket.gethostname())}:{port} · connect a peer", fg="#a6d189")
+            except OSError: self.status.config(text="●  Local · peer listener unavailable", fg=MUTED)
+
+    def select(self, n, refresh=True):
+        if self.selected and self.selected != n["id"]: self.save()
+        self.selected = n["id"]
+        self.title.delete(0, "end"); self.title.insert(0, n["title"])
+        self.text.delete("1.0", "end"); self.text.insert("1.0", n["body"])
+        self.timestamp.config(text=f"Updated {n['updated']} · UTC")
+        if refresh: self.refresh()
+
+    def save(self):
+        if not self.selected: return
+        n = next((x for x in self.store.all() if x["id"] == self.selected), None)
+        if not n: return
+        n.update(title=self.title.get().strip() or "Untitled", body=self.text.get("1.0", "end-1c"), updated=utc_now())
+        self.store.put(n); self.timestamp.config(text=f"Updated {n['updated']} · UTC"); self.sync.broadcast()
+
+    def schedule_save(self, _=None):
+        if self.saving: self.root.after_cancel(self.saving)
+        self.saving = self.root.after(450, self._save_refresh)
+
+    def _save_refresh(self): self.saving = None; self.save()
+
+    def new(self):
+        self.save(); n = self.store.create(); self.sync.broadcast(); self.selected = n["id"]; self.refresh()
+
+    def delete(self):
+        if not self.selected: return
+        n = next((x for x in self.store.all() if x["id"] == self.selected), None)
+        if n:
+            n.update(deleted=1, updated=utc_now()); self.store.put(n); self.sync.broadcast()
+        self.selected = None; self.refresh()
+
+    def connect(self):
+        from tkinter import simpledialog
+        peer = simpledialog.askstring("Connect peer", "Peer address (host or host:port):", parent=self.root)
+        if peer:
+            self.sync.connect(peer.strip())
+            self.status.config(text=f"●  Connecting to {peer.strip()} · TCP 47473", fg=ACCENT)
+
+    def run(self): self.root.mainloop()
+
+
+def tui(store, sync):
+    import curses
+    def draw(stdscr):
+        curses.curs_set(1); curses.use_default_colors(); stdscr.keypad(True)
+        idx = 0; editing = False; notes = []
+        while True:
+            notes = sorted((n for n in store.all() if not n["deleted"]), key=lambda n:n["updated"], reverse=True)
+            if idx >= len(notes): idx = max(0, len(notes)-1)
+            stdscr.erase(); h,w = stdscr.getmaxyx()
+            stdscr.addstr(0,0," Notering  ·  ONLINE NOTES · UTC ", curses.A_REVERSE)
+            stdscr.addstr(1,0,"─"*max(1,w-1))
+            split = min(30, max(16, w//3))
+            for i,n in enumerate(notes[:h-5]):
+                label = (n["title"] or "Untitled")[:split-3]
+                stdscr.addnstr(i+2,1,label,split-2,curses.A_REVERSE if i==idx else 0)
+            stdscr.addstr(1,split,"│")
+            if notes:
+                n=notes[idx]
+                stdscr.addnstr(2,split+2,n["title"],max(1,w-split-4),curses.A_BOLD)
+                stdscr.addnstr(3,split+2,n["updated"]+" UTC",max(1,w-split-4),curses.A_DIM)
+                lines=n["body"].splitlines()
+                for j,line in enumerate(lines[:max(0,h-7)]): stdscr.addnstr(j+5,split+2,line,max(1,w-split-4))
+            stdscr.addstr(h-2,0,"n new  e edit  d delete  ↑↓ select  q quit  ·  Ctrl+S sync",curses.A_DIM)
+            try: stdscr.refresh(); key=stdscr.getch()
+            except curses.error: continue
+            if key in (ord('q'), 27): break
+            if key in (ord('n'),ord('N')):
+                n=store.create(); sync.broadcast(); notes.append(n); idx=len(notes)-1
+            elif key in (curses.KEY_UP,ord('k')): idx=max(0,idx-1)
+            elif key in (curses.KEY_DOWN,ord('j')): idx=min(len(notes)-1,idx+1)
+            elif key in (ord('d'),ord('D')) and notes:
+                n=notes[idx]; n.update(deleted=1,updated=utc_now()); store.put(n); sync.broadcast()
+            elif key in (ord('e'),ord('E')) and notes:
+                n=notes[idx]
+                stdscr.addstr(h-1,0,"Title: "); curses.echo(); title=stdscr.getstr(h-1,7,max(1,w-8)).decode(errors="replace"); curses.noecho()
+                stdscr.addstr(h-1,0,"Body: "); curses.echo(); body=stdscr.getstr(h-1,6,max(1,w-7)).decode(errors="replace"); curses.noecho()
+                n.update(title=title or n["title"],body=body,updated=utc_now()); store.put(n); sync.broadcast()
+            elif key == 19: sync.broadcast()
+    curses.wrapper(draw)
+
+
+def main():
+    parser=argparse.ArgumentParser(description="Notering peer-to-peer notes")
+    parser.add_argument("--tui",action="store_true",help="open terminal interface")
+    parser.add_argument("--listen",type=int,default=47473,help="peer sync port")
+    parser.add_argument("--peer",help="connect to host[:port]")
+    args=parser.parse_args()
+    store=Store(); sync=Sync(store)
+    try: sync.listen(port=args.listen)
+    except OSError: pass
+    if args.peer: sync.connect(args.peer)
+    if args.tui: tui(store,sync)
+    else: Gui(store,sync).run()
+
+if __name__ == "__main__": main()
