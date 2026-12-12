@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
-from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, utc_now
+from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, utc_now, window_clock_title
 
 
 CSS = f"""
@@ -38,7 +38,7 @@ scrolledwindow {{ border: 0; }}
 
 class NoteringWindow(Gtk.ApplicationWindow):
     def __init__(self, application, store, sync):
-        super().__init__(application=application, title="Notering")
+        super().__init__(application=application, title=window_clock_title())
         self.store = store
         self.sync = sync
         self.selected = None
@@ -56,7 +56,12 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self._build_ui()
         self.sync.on_change = lambda: GLib.idle_add(self.refresh)
         self.connect("close-request", self._close_request)
+        GLib.timeout_add_seconds(1, self._update_window_clock)
         self.refresh()
+
+    def _update_window_clock(self):
+        self.set_title(window_clock_title())
+        return GLib.SOURCE_CONTINUE
 
     def _build_ui(self):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -269,6 +274,30 @@ class NoteringWindow(Gtk.ApplicationWindow):
         content.set_margin_bottom(16)
         content.set_margin_start(16)
         content.set_margin_end(16)
+        content.append(Gtk.Label(label="Nearby peers on this network", xalign=0))
+        peer_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        content.append(peer_list)
+
+        def refresh_peers():
+            child = peer_list.get_first_child()
+            while child:
+                following = child.get_next_sibling()
+                peer_list.remove(child)
+                child = following
+            peers = self.sync.discovered_peers()
+            if not peers:
+                waiting = Gtk.Label(label="Searching for Notering peers…", xalign=0)
+                waiting.add_css_class("muted")
+                peer_list.append(waiting)
+            for peer in peers:
+                address_text = f"{peer['host']}:{peer['port']}"
+                peer_button = Gtk.Button(label=f"{peer['name']}  ·  {address_text}")
+                peer_button.connect("clicked", lambda _button, address=address_text:
+                                    self._connect_to_peer(address, dialog))
+                peer_list.append(peer_button)
+            return GLib.SOURCE_CONTINUE if dialog.get_visible() else GLib.SOURCE_REMOVE
+
+        content.append(Gtk.Label(label="Or enter an address", xalign=0))
         content.append(Gtk.Label(label="Peer address (host or host:port)", xalign=0))
         address = Gtk.Entry()
         address.set_placeholder_text("192.168.1.42")
@@ -276,14 +305,21 @@ class NoteringWindow(Gtk.ApplicationWindow):
 
         def response(dialog, response_id):
             peer = address.get_text().strip()
-            dialog.destroy()
             if response_id == Gtk.ResponseType.OK and peer:
-                self.sync.connect(peer)
-                self.status.set_label(f"●  Connecting to {peer} · TCP 47473")
+                self._connect_to_peer(peer, dialog)
+            else:
+                dialog.destroy()
 
         dialog.connect("response", response)
         dialog.present()
+        refresh_peers()
+        GLib.timeout_add_seconds(2, refresh_peers)
         address.grab_focus()
+
+    def _connect_to_peer(self, peer, dialog):
+        self.sync.connect(peer)
+        self.status.set_label(f"●  Connecting to {peer} · TCP")
+        dialog.destroy()
 
     def _close_request(self, *_):
         self._cancel_save()

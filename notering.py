@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,14 @@ BG, PANEL, FIELD, FG, MUTED, ACCENT = "#111318", "#191c23", "#222630", "#e7eaf0"
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def window_clock_title() -> str:
+    now = datetime.now().astimezone()
+    local = now.strftime("%Y-%m-%d %H:%M:%S")
+    zone = now.tzname() or "Local"
+    utc = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return f"Notering · UTC {utc} · Local {local} {zone}"
 
 
 class Store:
@@ -84,18 +93,83 @@ class PeerHandler(socketserver.StreamRequestHandler):
 
 
 class Sync:
+    DISCOVERY_GROUP = "239.255.47.73"
+    DISCOVERY_PORT = 47474
+
     def __init__(self, store):
         self.store = store
         self.server = None
         self.peers = set()
         self.lock = threading.Lock()
         self.on_change = lambda: None
+        self.instance_id = uuid.uuid4().hex
+        self._discovered = {}
+        self._discovery_lock = threading.Lock()
+        self._discovery_thread = None
 
     def listen(self, host="0.0.0.0", port=47473):
-        if self.server: return self.server.server_address
-        self.server = PeerServer((host, port), self.store, self.on_change)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        if not self.server:
+            self.server = PeerServer((host, port), self.store, self.on_change)
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.start_discovery(self.server.server_address[1])
         return self.server.server_address
+
+    def start_discovery(self, port=47473):
+        if self._discovery_thread and self._discovery_thread.is_alive():
+            return
+        self._discovery_thread = threading.Thread(
+            target=self._discover_loop, args=(port,), daemon=True
+        )
+        self._discovery_thread.start()
+
+    def _discover_loop(self, port):
+        group = socket.inet_aton(self.DISCOVERY_GROUP)
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                            group + socket.inet_aton("0.0.0.0"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            sock.bind(("", self.DISCOVERY_PORT))
+            sock.settimeout(1)
+        except OSError:
+            try: sock.close()
+            except (OSError, UnboundLocalError): pass
+            return
+
+        next_announce = 0
+        while True:
+            now = time.monotonic()
+            if now >= next_announce:
+                packet = json.dumps({"type": "notering-discovery", "version": 1,
+                                     "id": self.instance_id, "name": socket.gethostname(),
+                                     "port": port}, separators=(",", ":")).encode()
+                try: sock.sendto(packet, (self.DISCOVERY_GROUP, self.DISCOVERY_PORT))
+                except OSError: pass
+                next_announce = now + 3
+            try:
+                packet, address = sock.recvfrom(2048)
+                peer = json.loads(packet)
+                peer_port = int(peer.get("port", 0))
+                if (peer.get("type") == "notering-discovery" and peer.get("version") == 1
+                        and peer.get("id") != self.instance_id and 1 <= peer_port <= 65535):
+                    key = (address[0], peer_port)
+                    with self._discovery_lock:
+                        self._discovered[key] = (str(peer.get("name") or address[0]), now)
+            except socket.timeout:
+                pass
+            except (OSError, ValueError, TypeError):
+                continue
+            with self._discovery_lock:
+                self._discovered = {key: value for key, value in self._discovered.items()
+                                    if now - value[1] < 12}
+
+    def discovered_peers(self):
+        with self._discovery_lock:
+            peers = list(self._discovered.items())
+        return [{"host": host, "port": port, "name": name}
+                for (host, port), (name, _seen) in sorted(peers)]
 
     def connect(self, address, port=47473):
         host = address
@@ -133,7 +207,7 @@ class Gui:
         self.tk = tkinter
         self.store, self.sync = store, sync
         self.root = tkinter.Tk()
-        self.root.title("Notering")
+        self.root.title(window_clock_title())
         self.root.geometry("980x660")
         self.root.minsize(720, 480)
         self.root.configure(bg=BG)
@@ -143,6 +217,11 @@ class Gui:
         self._layout()
         self.sync.on_change = lambda: self.root.after(0, self.refresh)
         self.refresh()
+        self._update_window_clock()
+
+    def _update_window_clock(self):
+        self.root.title(window_clock_title())
+        self.root.after(1000, self._update_window_clock)
 
     def _layout(self):
         tk = self.tk
@@ -212,11 +291,49 @@ class Gui:
         self.selected = None; self.refresh()
 
     def connect(self):
-        from tkinter import simpledialog
-        peer = simpledialog.askstring("Connect peer", "Peer address (host or host:port):", parent=self.root)
-        if peer:
-            self.sync.connect(peer.strip())
-            self.status.config(text=f"●  Connecting to {peer.strip()} · TCP 47473", fg=ACCENT)
+        tk = self.tk
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Find peers")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=PANEL)
+        dialog.geometry("420x360")
+        tk.Label(dialog, text="Nearby peers on this network", bg=PANEL, fg=FG).pack(
+            anchor="w", padx=14, pady=(14, 6))
+        peers = tk.Listbox(dialog, bg=FIELD, fg=FG, selectbackground="#3b4b68",
+                           relief="flat", borderwidth=0)
+        peers.pack(fill="both", expand=True, padx=14, pady=6)
+        addresses = []
+
+        def refresh_peers():
+            if not dialog.winfo_exists():
+                return
+            found = self.sync.discovered_peers()
+            addresses[:] = [f"{peer['host']}:{peer['port']}" for peer in found]
+            peers.delete(0, "end")
+            for peer in found:
+                peers.insert("end", f"{peer['name']}  ·  {peer['host']}:{peer['port']}")
+            if not found:
+                peers.insert("end", "Searching for Notering peers…")
+            dialog.after(2000, refresh_peers)
+
+        refresh_peers()
+
+        tk.Label(dialog, text="Or enter an address", bg=PANEL, fg=MUTED).pack(
+            anchor="w", padx=14, pady=(8, 2))
+        address = tk.Entry(dialog, bg=FIELD, fg=FG, insertbackground=FG, relief="flat")
+        address.pack(fill="x", padx=14, pady=6, ipady=6)
+
+        def connect_selected():
+            selection = peers.curselection()
+            peer = addresses[selection[0]] if selection and selection[0] < len(addresses) else address.get().strip()
+            if peer:
+                self.sync.connect(peer)
+                self.status.config(text=f"●  Connecting to {peer} · TCP", fg=ACCENT)
+                dialog.destroy()
+
+        tk.Button(dialog, text="Connect", command=connect_selected, bg=ACCENT, fg=BG,
+                  relief="flat", padx=12).pack(anchor="e", padx=14, pady=(4, 14))
 
     def run(self): self.root.mainloop()
 
