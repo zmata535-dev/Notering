@@ -8,6 +8,7 @@ from pathlib import Path
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.metrics import dp
+from kivy.properties import ColorProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
@@ -15,7 +16,8 @@ from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
-from notering import Store, Sync, clock_header_text, utc_now
+from notering import (DEFAULT_NOTE_COLOR, NOTE_COLOR_PRESETS, Store, Sync,
+                      clock_header_text, note_text_colors, utc_now)
 
 
 BG = (0.067, 0.075, 0.094, 1)
@@ -23,6 +25,19 @@ PANEL = (0.098, 0.11, 0.137, 1)
 FIELD = (0.133, 0.149, 0.188, 1)
 FG = (0.91, 0.92, 0.95, 1)
 ACCENT = (0.67, 0.78, 1, 1)
+
+
+class ShadowTextInput(TextInput):
+    text_shadow_color = ColorProperty([0, 0, 0, 1])
+
+    def _get_line_options(self):
+        options = super()._get_line_options()
+        options["outline_width"] = dp(1)
+        options["outline_color"] = self.text_shadow_color
+        return options
+
+    def on_text_shadow_color(self, *_args):
+        self._trigger_refresh_line_options()
 
 
 class NoteringAndroidApp(App):
@@ -93,13 +108,13 @@ class NoteringAndroidApp(App):
         scroll.add_widget(self.notes_box)
         root.add_widget(scroll)
 
-        self.title_input = TextInput(hint_text="Note title", multiline=False, size_hint_y=None,
+        self.title_input = ShadowTextInput(hint_text="Note title", multiline=False, size_hint_y=None,
                                      height=dp(48), background_normal="", background_active="",
                                      background_color=FIELD, foreground_color=FG,
                                      cursor_color=ACCENT, font_name="/system/fonts/DroidSansMono.ttf", padding=dp(10))
         self.title_input.bind(text=self.schedule_save)
         root.add_widget(self.title_input)
-        self.body_input = TextInput(hint_text="Write a note…", multiline=True,
+        self.body_input = ShadowTextInput(hint_text="Write a note…", multiline=True,
                                     background_normal="", background_active="",
                                     background_color=FIELD, foreground_color=FG,
                                     cursor_color=ACCENT, font_name="/system/fonts/DroidSansMono.ttf", padding=dp(10))
@@ -109,6 +124,11 @@ class NoteringAndroidApp(App):
         self.updated_label = Label(text="All timestamps UTC", color=FG,
                                    font_name="/system/fonts/DroidSansMono.ttf", halign="left")
         footer.add_widget(self.updated_label)
+        self.color_button = Button(text="Color", size_hint_x=None, width=dp(76),
+                                   background_normal="", background_color=FIELD, color=FG,
+                                   font_name="/system/fonts/DroidSansMono.ttf", disabled=True)
+        self.color_button.bind(on_release=self.open_color_palette)
+        footer.add_widget(self.color_button)
         self.edit_button = Button(text="Edit", size_hint_x=None, width=dp(76),
                                   background_normal="", background_color=FIELD, color=FG,
                                   font_name="/system/fonts/DroidSansMono.ttf", disabled=True)
@@ -158,15 +178,67 @@ class NoteringAndroidApp(App):
             self.title_input.readonly = True
             self.body_input.readonly = True
             self.edit_button.disabled = True
+            self.color_button.disabled = True
             self.edit_button.text = "Edit"
             self.updated_label.text = "Select a note"
             self.loading_note = False
+            self._apply_note_colors(DEFAULT_NOTE_COLOR)
         else:
             self.title_input.disabled = False
             self.body_input.disabled = False
             self.title_input.readonly = not self.editing
             self.body_input.readonly = not self.editing
             self.edit_button.disabled = False
+            self.color_button.disabled = False
+            current = next((item for item in notes if item["id"] == self.selected_id), None)
+            if current:
+                self._apply_note_colors(current.get("color", DEFAULT_NOTE_COLOR))
+
+    @staticmethod
+    def _kivy_color(value):
+        return tuple(int(value[index:index + 2], 16) / 255 for index in (1, 3, 5)) + (1,)
+
+    def _apply_note_colors(self, color):
+        foreground, shadow = note_text_colors(color)
+        for widget in (self.title_input, self.body_input):
+            widget.background_color = self._kivy_color(color)
+            widget.foreground_color = self._kivy_color(foreground)
+            widget.disabled_foreground_color = self._kivy_color(foreground)
+            widget.text_shadow_color = self._kivy_color(shadow)
+
+    def open_color_palette(self, *_):
+        content = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(10),
+                            size_hint_y=None)
+        content.bind(minimum_height=content.setter("height"))
+        for kind, heading in (("dark", "Dark"), ("light", "Light pastel")):
+            content.add_widget(Label(text=heading, size_hint_y=None, height=dp(26), color=FG,
+                                     font_name="/system/fonts/DroidSansMono.ttf"))
+            for name, color, preset_kind in NOTE_COLOR_PRESETS:
+                if preset_kind != kind:
+                    continue
+                foreground, _shadow = note_text_colors(color)
+                option = Button(text=name, size_hint_y=None, height=dp(40),
+                                background_normal="", background_color=self._kivy_color(color),
+                                color=self._kivy_color(foreground),
+                                font_name="/system/fonts/DroidSansMono.ttf")
+                option.bind(on_release=lambda _button, value=color: self.set_note_color(value))
+                content.add_widget(option)
+        scroll = ScrollView(do_scroll_x=False)
+        scroll.add_widget(content)
+        self.color_popup = Popup(title="Note background", content=scroll,
+                                 size_hint=(0.82, 0.72))
+        self.color_popup.open()
+
+    def set_note_color(self, color):
+        note = next((item for item in self.store.all() if item["id"] == self.selected_id), None)
+        if note and note.get("color", DEFAULT_NOTE_COLOR) != color:
+            note.update(color=color, updated=utc_now())
+            if self.store.put(note):
+                self._apply_note_colors(color)
+                self.updated_label.text = f"Updated {note['updated']} · UTC"
+                self.sync.broadcast()
+                self.refresh_list()
+        self.color_popup.dismiss()
 
     def select_note(self, note):
         if getattr(self, "save_event", None):
@@ -179,6 +251,7 @@ class NoteringAndroidApp(App):
         self.title_input.text = note["title"]
         self.body_input.text = note["body"]
         self.updated_label.text = f"Updated {note['updated']} · UTC"
+        self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
         self.loading_note = False
         self.edit_button.text = "Edit"
         self.refresh_list()
@@ -237,6 +310,7 @@ class NoteringAndroidApp(App):
         self.title_input.text = note["title"]
         self.body_input.text = note["body"]
         self.updated_label.text = f"Updated {note['updated']} · UTC"
+        self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
         self.loading_note = False
         self.refresh_list()
         self.edit_button.text = "Done"

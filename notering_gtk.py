@@ -9,8 +9,23 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
-from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, clock_header_text, utc_now
+from notering import (ACCENT, BG, DEFAULT_NOTE_COLOR, FIELD, FG, MUTED, NOTE_COLOR_PRESETS,
+                      PANEL, clock_header_text, note_text_colors, utc_now)
 
+
+PALETTE_CSS = "\n".join(
+    f".note-bg-{color[1:]}, .note-bg-{color[1:]} text "
+    f"{{ background-color: {color}; color: {note_text_colors(color)[0]}; "
+    f"caret-color: {note_text_colors(color)[0]}; "
+    f"text-shadow: 1px 1px 2px {note_text_colors(color)[1]}; }}"
+    for _name, color, _kind in NOTE_COLOR_PRESETS
+)
+PALETTE_BUTTON_CSS = "\n".join(
+    f"button.palette-{color[1:]} "
+    f"{{ background-color: {color}; color: {note_text_colors(color)[0]}; "
+    f"text-shadow: 1px 1px 2px {note_text_colors(color)[1]}; }}"
+    for _name, color, _kind in NOTE_COLOR_PRESETS
+)
 
 CSS = f"""
 window {{ background: {BG}; color: {FG}; font-family: monospace; font-size: 10pt; }}
@@ -33,6 +48,8 @@ button.primary {{ background: {ACCENT}; color: {BG}; font-weight: bold; }}
 button.primary:hover {{ background: #c0d5ff; }}
 button.note.selected {{ background: {FIELD}; color: {FG}; }}
 scrolledwindow {{ border: 0; }}
+{PALETTE_CSS}
+{PALETTE_BUTTON_CSS}
 """
 
 
@@ -99,7 +116,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
 
         self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.sidebar.add_css_class("panel")
-        self.sidebar.set_size_request(260, -1)
+        self.sidebar.set_size_request(208, -1)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_vexpand(True)
@@ -111,6 +128,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.editor = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.editor.add_css_class("panel")
         self.title_input = Gtk.Entry()
+        self.title_input.add_css_class("note-content")
         self.title_input.set_placeholder_text("Note title")
         self.title_input.connect("changed", self._schedule_save)
         self.editor.append(self.title_input)
@@ -119,6 +137,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         text_scroll.set_vexpand(True)
         self.body_input = Gtk.TextView()
+        self.body_input.add_css_class("note-content")
         self.body_input.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.body_buffer = self.body_input.get_buffer()
         self.body_buffer.connect("changed", self._schedule_save)
@@ -131,6 +150,9 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.timestamp.set_xalign(0)
         footer.append(self.timestamp)
         footer.append(Gtk.Box(hexpand=True))
+        self.palette_button = Gtk.MenuButton(label="Background")
+        self.palette_button.set_popover(self._build_palette_popover())
+        footer.append(self.palette_button)
         self.edit_button = Gtk.Button(label="Edit")
         self.edit_button.connect("clicked", self.toggle_edit)
         footer.append(self.edit_button)
@@ -179,6 +201,10 @@ class NoteringWindow(Gtk.ApplicationWindow):
             self.selected = None
         if not self.selected:
             self._set_editor_enabled(False)
+        else:
+            note = next((item for item in notes if item["id"] == self.selected), None)
+            if note:
+                self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
 
         server = self.sync.server
         if server:
@@ -197,10 +223,51 @@ class NoteringWindow(Gtk.ApplicationWindow):
             except OSError:
                 self.status.set_label("●  Local · peer listener unavailable")
 
+    def _build_palette_popover(self):
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        content.set_margin_top(8)
+        content.set_margin_bottom(8)
+        content.set_margin_start(8)
+        content.set_margin_end(8)
+        for kind, heading in (("dark", "Dark"), ("light", "Light pastel")):
+            label = Gtk.Label(label=heading, xalign=0)
+            label.add_css_class("muted")
+            content.append(label)
+            for name, color, preset_kind in NOTE_COLOR_PRESETS:
+                if preset_kind != kind:
+                    continue
+                button = Gtk.Button(label=name)
+                button.add_css_class(f"palette-{color[1:]}")
+                button.connect("clicked", self.set_note_color, color)
+                content.append(button)
+        popover = Gtk.Popover()
+        popover.set_child(content)
+        return popover
+
+    def _apply_note_colors(self, color):
+        style_class = f"note-bg-{color[1:]}"
+        for widget in (self.title_input, self.body_input):
+            for _name, preset_color, _kind in NOTE_COLOR_PRESETS:
+                widget.remove_css_class(f"note-bg-{preset_color[1:]}")
+            widget.add_css_class(style_class)
+
+    def set_note_color(self, _button, color):
+        note = next((item for item in self.store.all() if item["id"] == self.selected), None)
+        if not note or note.get("color", DEFAULT_NOTE_COLOR) == color:
+            return
+        note.update(color=color, updated=utc_now())
+        if self.store.put(note):
+            self._apply_note_colors(color)
+            self.timestamp.set_label(f"Updated {note['updated']} · UTC")
+            self.sync.broadcast()
+            self.palette_button.get_popover().popdown()
+            self.refresh()
+
     def _set_editor_enabled(self, enabled):
         self.title_input.set_sensitive(enabled)
         self.body_input.set_sensitive(enabled)
         self.edit_button.set_sensitive(enabled)
+        self.palette_button.set_sensitive(enabled)
         if not enabled:
             self.editing = False
             self.loading = True
@@ -211,6 +278,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
             self.title_input.set_editable(False)
             self.body_input.set_editable(False)
             self.edit_button.set_label("Edit")
+            self._apply_note_colors(DEFAULT_NOTE_COLOR)
 
     def select_note(self, note, refresh=True):
         if self.selected and self.selected != note["id"]:
@@ -226,6 +294,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.body_buffer.set_text(note["body"])
         self.timestamp.set_label(f"Updated {note['updated']} · UTC")
         self.loading = False
+        self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
         self.title_input.set_editable(False)
         self.body_input.set_editable(False)
         self.edit_button.set_label("Edit")

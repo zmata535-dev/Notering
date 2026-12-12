@@ -19,6 +19,41 @@ from pathlib import Path
 APP = "Notering"
 DB_PATH = Path(os.environ.get("NOTERING_DB", Path.home() / ".local/share/notering/notes.sqlite3"))
 BG, PANEL, FIELD, FG, MUTED, ACCENT = "#111318", "#191c23", "#222630", "#e7eaf0", "#8d96a8", "#abc7ff"
+DEFAULT_NOTE_COLOR = FIELD
+NOTE_COLOR_PRESETS = (
+    ("Midnight", "#20243a", "dark"),
+    ("Forest", "#20392f", "dark"),
+    ("Plum", "#38263f", "dark"),
+    ("Ocean", "#1c3948", "dark"),
+    ("Graphite", "#222630", "dark"),
+    ("Rose", "#f5dfe5", "light"),
+    ("Peach", "#ffe4cf", "light"),
+    ("Lemon", "#fff2c2", "light"),
+    ("Mint", "#dff1e3", "light"),
+    ("Sky", "#dceafa", "light"),
+)
+NOTE_COLOR_MAP = {color.lower(): name for name, color, _kind in NOTE_COLOR_PRESETS}
+
+
+def note_text_colors(background):
+    """Return readable text and shadow colors for a #RRGGBB background."""
+    try:
+        red, green, blue = (int(background[index:index + 2], 16) / 255
+                            for index in (1, 3, 5))
+    except (TypeError, ValueError):
+        background = DEFAULT_NOTE_COLOR
+        red, green, blue = (int(background[index:index + 2], 16) / 255
+                            for index in (1, 3, 5))
+
+    def linear(channel):
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    white_contrast = 1.05 / (luminance + 0.05)
+    black_contrast = (luminance + 0.05) / 0.05
+    foreground = "#ffffff" if white_contrast >= black_contrast else "#171717"
+    shadow = "#000000" if foreground == "#ffffff" else "#ffffff"
+    return foreground, shadow
 
 
 def utc_now() -> str:
@@ -42,27 +77,34 @@ class Store:
             self.db.execute("""CREATE TABLE IF NOT EXISTS notes (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
                 updated TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
-                origin TEXT NOT NULL DEFAULT '')""")
+                origin TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '#222630')""")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(notes)")}
+            if "color" not in columns:
+                self.db.execute("ALTER TABLE notes ADD COLUMN color TEXT NOT NULL DEFAULT '#222630'")
 
     def all(self):
         with self.lock:
-            return [dict(zip(("id", "title", "body", "updated", "deleted", "origin"), r))
-                    for r in self.db.execute("SELECT id,title,body,updated,deleted,origin FROM notes")]
+            return [dict(zip(("id", "title", "body", "updated", "deleted", "origin", "color"), r))
+                    for r in self.db.execute("SELECT id,title,body,updated,deleted,origin,color FROM notes")]
 
     def put(self, note):
         if not all(k in note for k in ("id", "title", "body", "updated")): return False
         with self.lock, self.db:
-            old = self.db.execute("SELECT updated FROM notes WHERE id=?", (note["id"],)).fetchone()
+            old = self.db.execute("SELECT updated,color FROM notes WHERE id=?", (note["id"],)).fetchone()
             if old and old[0] >= note["updated"]: return False
-            self.db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?,?,?,?)",
+            color = str(note.get("color", old[1] if old else DEFAULT_NOTE_COLOR)).lower()
+            if color not in NOTE_COLOR_MAP:
+                color = DEFAULT_NOTE_COLOR
+            self.db.execute("INSERT OR REPLACE INTO notes VALUES(?,?,?,?,?,?,?)",
                 (str(note["id"]), str(note["title"]), str(note["body"]), str(note["updated"]),
-                 int(note.get("deleted", 0)), str(note.get("origin", "peer"))))
+                 int(note.get("deleted", 0)), str(note.get("origin", "peer")),
+                 color))
         return True
 
     def create(self, title="Untitled"):
         import uuid
         note = dict(id=uuid.uuid4().hex, title=title, body="", updated=utc_now(), deleted=0,
-                    origin=socket.gethostname())
+                    origin=socket.gethostname(), color=DEFAULT_NOTE_COLOR)
         self.put(note)
         return note
 
@@ -291,18 +333,44 @@ class Gui:
                                     anchor="w", pady=5)
         self.clock_label.pack(fill="x")
         body = tk.Frame(self.root, bg=BG); body.pack(fill="both", expand=True, padx=16, pady=16)
-        self.sidebar = tk.Frame(body, bg=PANEL, width=260); self.sidebar.pack(side="left", fill="y"); self.sidebar.pack_propagate(False)
+        self.sidebar = tk.Frame(body, bg=PANEL, width=208); self.sidebar.pack(side="left", fill="y"); self.sidebar.pack_propagate(False)
         self.listing = tk.Frame(self.sidebar, bg=PANEL); self.listing.pack(fill="both", expand=True, padx=8, pady=8)
         self.editor = tk.Frame(body, bg=PANEL); self.editor.pack(side="left", fill="both", expand=True, padx=(12,0))
-        self.title = tk.Entry(self.editor, bg=FIELD, fg=FG, insertbackground=FG, relief="flat", font=("monospace", 15), borderwidth=0)
+        self.title = tk.Entry(self.editor, bg=FIELD, fg=FG, insertbackground=FG,
+                              disabledforeground=FG, highlightthickness=1,
+                              highlightbackground="#000000", highlightcolor=ACCENT,
+                              relief="flat", font=("monospace", 15), borderwidth=0)
         self.title.pack(fill="x", padx=18, pady=(18,10), ipady=10)
         self.title.bind("<KeyRelease>", self.schedule_save)
-        self.text = tk.Text(self.editor, bg=FIELD, fg=FG, insertbackground=FG, selectbackground="#3b4b68", relief="flat", wrap="word", undo=True, padx=14, pady=14, font=("monospace", 11))
+        self.text = tk.Text(self.editor, bg=FIELD, fg=FG, insertbackground=FG,
+                            selectbackground="#3b4b68", selectforeground="#ffffff",
+                            highlightthickness=1, highlightbackground="#000000",
+                            highlightcolor=ACCENT,
+                            relief="flat", wrap="word", undo=True, padx=14, pady=14,
+                            font=("monospace", 11))
         self.text.pack(fill="both", expand=True, padx=18, pady=(0,10)); self.text.bind("<KeyRelease>", self.schedule_save)
         self.title.config(state="disabled")
         self.text.config(state="disabled")
         footer = tk.Frame(self.editor, bg=PANEL); footer.pack(fill="x", padx=18, pady=(0,14))
         self.timestamp = tk.Label(footer, text="", bg=PANEL, fg=MUTED); self.timestamp.pack(side="left")
+        self.color_menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG,
+                                  activebackground=ACCENT, activeforeground=BG)
+        for kind, label in (("dark", "Dark palettes"), ("light", "Light pastel palettes")):
+            if kind == "light":
+                self.color_menu.add_separator()
+            self.color_menu.add_command(label=label, state="disabled", background=PANEL,
+                                        foreground=MUTED)
+            for name, color, preset_kind in NOTE_COLOR_PRESETS:
+                if preset_kind != kind:
+                    continue
+                foreground, _shadow = note_text_colors(color)
+                self.color_menu.add_command(
+                    label=f"  {name}", background=color, foreground=foreground,
+                    activebackground=color, activeforeground=foreground,
+                    command=lambda value=color: self.set_note_color(value))
+        self.color_button = tk.Menubutton(footer, text="Background ▾", menu=self.color_menu,
+                                          bg=FIELD, fg=FG, relief="flat", state="disabled")
+        self.color_button.pack(side="right", padx=(8, 0))
         self.edit_button = tk.Button(footer, text="Edit", command=self.toggle_edit,
                                      bg=FIELD, fg=FG, relief="flat")
         self.edit_button.pack(side="right", padx=(8,0))
@@ -329,6 +397,12 @@ class Gui:
             self.title.config(state="disabled")
             self.text.config(state="disabled")
             self.edit_button.config(text="Edit", state="disabled")
+            self.color_button.config(state="disabled")
+            self._apply_note_colors(DEFAULT_NOTE_COLOR)
+        else:
+            note = next((item for item in notes if item["id"] == self.selected), None)
+            if note:
+                self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
         if not self.sync.server:
             try:
                 host, port = self.sync.listen()
@@ -349,6 +423,7 @@ class Gui:
         self.selected = n["id"]
         self.editing = False
         self.edit_button.config(text="Edit", state="normal")
+        self.color_button.config(state="normal")
         self.title.config(state="normal")
         self.text.config(state="normal")
         self.title.delete(0, "end"); self.title.insert(0, n["title"])
@@ -356,7 +431,27 @@ class Gui:
         self.title.config(state="disabled")
         self.text.config(state="disabled")
         self.timestamp.config(text=f"Updated {n['updated']} · UTC")
+        self._apply_note_colors(n.get("color", DEFAULT_NOTE_COLOR))
         if refresh: self.refresh()
+
+    def _apply_note_colors(self, background):
+        foreground, shadow = note_text_colors(background)
+        self.title.config(bg=background, fg=foreground, insertbackground=foreground,
+                          disabledforeground=foreground, highlightbackground=shadow)
+        self.text.config(bg=background, fg=foreground, insertbackground=foreground,
+                         selectforeground=background, selectbackground=foreground,
+                         highlightbackground=shadow)
+
+    def set_note_color(self, color):
+        note = next((item for item in self.store.all() if item["id"] == self.selected), None)
+        if not note or note.get("color", DEFAULT_NOTE_COLOR) == color:
+            return
+        note.update(color=color, updated=utc_now())
+        if self.store.put(note):
+            self._apply_note_colors(color)
+            self.timestamp.config(text=f"Updated {note['updated']} · UTC")
+            self.sync.broadcast()
+            self.refresh()
 
     def save(self):
         if not self.selected or not self.editing: return
