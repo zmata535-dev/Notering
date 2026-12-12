@@ -222,6 +222,7 @@ class Gui:
         self._apply_windows_dwm_frame()
         self.firewall_port = (sync.server.server_address[1] if sync.server else 47473)
         self.selected = None
+        self.editing = False
         self.saving = None
         self._layout()
         self.sync.on_change = lambda: self.root.after(0, self.refresh)
@@ -302,6 +303,10 @@ class Gui:
         self.text.config(state="disabled")
         footer = tk.Frame(self.editor, bg=PANEL); footer.pack(fill="x", padx=18, pady=(0,14))
         self.timestamp = tk.Label(footer, text="", bg=PANEL, fg=MUTED); self.timestamp.pack(side="left")
+        self.edit_button = tk.Button(footer, text="Edit", command=self.toggle_edit,
+                                     bg=FIELD, fg=FG, relief="flat")
+        self.edit_button.pack(side="right", padx=(8,0))
+        self.edit_button.config(state="disabled")
         tk.Button(footer, text="Delete", command=self.delete, bg=FIELD, fg=MUTED, relief="flat").pack(side="right")
         self.status = tk.Label(self.root, text="●  Local · share your address to sync", bg=BG, fg=MUTED, anchor="w", padx=18, pady=8); self.status.pack(fill="x")
 
@@ -315,6 +320,7 @@ class Gui:
         if self.selected and not any(n["id"] == self.selected for n in notes):
             self.selected = None
         if not self.selected:
+            self.editing = False
             self.title.config(state="normal")
             self.text.config(state="normal")
             self.title.delete(0, "end")
@@ -322,6 +328,7 @@ class Gui:
             self.timestamp.config(text="")
             self.title.config(state="disabled")
             self.text.config(state="disabled")
+            self.edit_button.config(text="Edit", state="disabled")
         if not self.sync.server:
             try:
                 host, port = self.sync.listen()
@@ -334,30 +341,72 @@ class Gui:
                 self.root.after_cancel(self.saving)
                 self.saving = None
             self.save()
+        elif self.selected == n["id"] and self.editing:
+            if self.saving:
+                self.root.after_cancel(self.saving)
+                self.saving = None
+            self.save()
         self.selected = n["id"]
+        self.editing = False
+        self.edit_button.config(text="Edit", state="normal")
         self.title.config(state="normal")
         self.text.config(state="normal")
         self.title.delete(0, "end"); self.title.insert(0, n["title"])
         self.text.delete("1.0", "end"); self.text.insert("1.0", n["body"])
+        self.title.config(state="disabled")
+        self.text.config(state="disabled")
         self.timestamp.config(text=f"Updated {n['updated']} · UTC")
         if refresh: self.refresh()
 
     def save(self):
-        if not self.selected: return
+        if not self.selected or not self.editing: return
         n = next((x for x in self.store.all() if x["id"] == self.selected), None)
         if not n: return
-        n.update(title=self.title.get().strip() or "Untitled", body=self.text.get("1.0", "end-1c"), updated=utc_now())
-        self.store.put(n); self.timestamp.config(text=f"Updated {n['updated']} · UTC"); self.sync.broadcast()
+        title = self.title.get().strip() or "Untitled"
+        body = self.text.get("1.0", "end-1c")
+        if (title, body) == (n["title"], n["body"]): return
+        n.update(title=title, body=body, updated=utc_now())
+        if self.store.put(n):
+            self.timestamp.config(text=f"Updated {n['updated']} · UTC")
+            self.sync.broadcast()
+            self.refresh()
+
+    def toggle_edit(self):
+        if not self.selected: return
+        if self.editing:
+            if self.saving:
+                self.root.after_cancel(self.saving)
+                self.saving = None
+            self.save()
+            self.editing = False
+            self.title.config(state="disabled")
+            self.text.config(state="disabled")
+            self.edit_button.config(text="Edit")
+        else:
+            self.editing = True
+            self.title.config(state="normal")
+            self.text.config(state="normal")
+            self.edit_button.config(text="Done")
+            self.title.focus_set()
 
     def schedule_save(self, _=None):
+        if not self.editing: return
         if self.saving: self.root.after_cancel(self.saving)
         self.saving = self.root.after(450, self._save_refresh)
 
     def _save_refresh(self): self.saving = None; self.save()
 
     def new(self):
+        if self.saving:
+            self.root.after_cancel(self.saving)
+            self.saving = None
+        self.save()
         n = self.store.create()
         self.select(n, refresh=False)
+        self.editing = True
+        self.title.config(state="normal")
+        self.text.config(state="normal")
+        self.edit_button.config(text="Done", state="normal")
         self.sync.broadcast()
         self.refresh()
 
@@ -366,6 +415,7 @@ class Gui:
         if self.saving:
             self.root.after_cancel(self.saving)
             self.saving = None
+        self.editing = False
         n = next((x for x in self.store.all() if x["id"] == self.selected), None)
         if n:
             n.update(deleted=1, updated=utc_now()); self.store.put(n); self.sync.broadcast()
@@ -556,7 +606,9 @@ def tui(store, sync):
                 n=notes[idx]
                 stdscr.addstr(h-1,0,"Title: "); curses.echo(); title=stdscr.getstr(h-1,7,max(1,w-8)).decode(errors="replace"); curses.noecho()
                 stdscr.addstr(h-1,0,"Body: "); curses.echo(); body=stdscr.getstr(h-1,6,max(1,w-7)).decode(errors="replace"); curses.noecho()
-                n.update(title=title or n["title"],body=body,updated=utc_now()); store.put(n); sync.broadcast()
+                title = title or n["title"]
+                if (title, body) != (n["title"], n["body"]):
+                    n.update(title=title,body=body,updated=utc_now()); store.put(n); sync.broadcast()
             elif key == 19: sync.broadcast()
     curses.wrapper(draw)
 

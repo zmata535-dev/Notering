@@ -109,6 +109,11 @@ class NoteringAndroidApp(App):
         self.updated_label = Label(text="All timestamps UTC", color=FG,
                                    font_name="/system/fonts/DroidSansMono.ttf", halign="left")
         footer.add_widget(self.updated_label)
+        self.edit_button = Button(text="Edit", size_hint_x=None, width=dp(76),
+                                  background_normal="", background_color=FIELD, color=FG,
+                                  font_name="/system/fonts/DroidSansMono.ttf", disabled=True)
+        self.edit_button.bind(on_release=self.toggle_edit)
+        footer.add_widget(self.edit_button)
         delete = Button(text="Delete", size_hint_x=None, width=dp(84),
                         background_normal="", background_color=FIELD, color=FG,
                         font_name="/system/fonts/DroidSansMono.ttf")
@@ -144,16 +149,24 @@ class NoteringAndroidApp(App):
         if self.selected_id and not any(n["id"] == self.selected_id for n in notes):
             self.selected_id = None
         if not self.selected_id:
+            self.editing = False
             self.loading_note = True
             self.title_input.text = ""
             self.body_input.text = ""
             self.title_input.disabled = True
             self.body_input.disabled = True
+            self.title_input.readonly = True
+            self.body_input.readonly = True
+            self.edit_button.disabled = True
+            self.edit_button.text = "Edit"
             self.updated_label.text = "Select a note"
             self.loading_note = False
         else:
             self.title_input.disabled = False
             self.body_input.disabled = False
+            self.title_input.readonly = not self.editing
+            self.body_input.readonly = not self.editing
+            self.edit_button.disabled = False
 
     def select_note(self, note):
         if getattr(self, "save_event", None):
@@ -161,31 +174,56 @@ class NoteringAndroidApp(App):
             self.save_event = None
         self.save_note()
         self.selected_id = note["id"]
+        self.editing = False
         self.loading_note = True
         self.title_input.text = note["title"]
         self.body_input.text = note["body"]
         self.updated_label.text = f"Updated {note['updated']} · UTC"
         self.loading_note = False
+        self.edit_button.text = "Edit"
         self.refresh_list()
 
     def schedule_save(self, *_):
-        if self.loading_note:
+        if self.loading_note or not self.editing:
             return
         if getattr(self, "save_event", None):
             self.save_event.cancel()
         self.save_event = Clock.schedule_once(lambda _dt: self.save_note(), 0.5)
 
     def save_note(self):
-        if not self.selected_id or not hasattr(self, "title_input"):
+        if not self.selected_id or not self.editing or not hasattr(self, "title_input"):
             return
         note = next((n for n in self.store.all() if n["id"] == self.selected_id), None)
         if not note:
             return
-        note.update(title=self.title_input.text.strip() or "Untitled",
-                    body=self.body_input.text, updated=utc_now())
-        self.store.put(note)
-        self.updated_label.text = f"Updated {note['updated']} · UTC"
-        self.sync.broadcast()
+        title = self.title_input.text.strip() or "Untitled"
+        body = self.body_input.text
+        if (title, body) == (note["title"], note["body"]):
+            return
+        note.update(title=title, body=body, updated=utc_now())
+        if self.store.put(note):
+            self.updated_label.text = f"Updated {note['updated']} · UTC"
+            self.sync.broadcast()
+            self.refresh_list()
+
+    def toggle_edit(self, *_):
+        if not self.selected_id:
+            return
+        if self.editing:
+            if getattr(self, "save_event", None):
+                self.save_event.cancel()
+                self.save_event = None
+            self.save_note()
+            self.editing = False
+            self.title_input.readonly = True
+            self.body_input.readonly = True
+            self.edit_button.text = "Edit"
+        else:
+            self.editing = True
+            self.title_input.readonly = False
+            self.body_input.readonly = False
+            self.edit_button.text = "Done"
+            self.title_input.focus = True
 
     def new_note(self):
         if getattr(self, "save_event", None):
@@ -194,21 +232,29 @@ class NoteringAndroidApp(App):
         self.save_note()
         note = self.store.create()
         self.selected_id = note["id"]
+        self.editing = True
         self.loading_note = True
         self.title_input.text = note["title"]
         self.body_input.text = note["body"]
         self.updated_label.text = f"Updated {note['updated']} · UTC"
         self.loading_note = False
         self.refresh_list()
+        self.edit_button.text = "Done"
+        self.title_input.readonly = False
+        self.body_input.readonly = False
         self.sync.broadcast()
 
     def delete_note(self):
+        if getattr(self, "save_event", None):
+            self.save_event.cancel()
+            self.save_event = None
         note = next((n for n in self.store.all() if n["id"] == self.selected_id), None)
         if note:
             note.update(deleted=1, updated=utc_now())
             self.store.put(note)
             self.sync.broadcast()
         self.selected_id = None
+        self.editing = False
         self.refresh_list()
 
     def connect_peer(self):

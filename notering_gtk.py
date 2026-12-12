@@ -42,6 +42,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.store = store
         self.sync = sync
         self.selected = None
+        self.editing = False
         self.loading = False
         self.save_source = 0
         self.set_default_size(980, 660)
@@ -130,6 +131,9 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.timestamp.set_xalign(0)
         footer.append(self.timestamp)
         footer.append(Gtk.Box(hexpand=True))
+        self.edit_button = Gtk.Button(label="Edit")
+        self.edit_button.connect("clicked", self.toggle_edit)
+        footer.append(self.edit_button)
         delete = Gtk.Button(label="Delete")
         delete.connect("clicked", self.delete_note)
         footer.append(delete)
@@ -196,29 +200,41 @@ class NoteringWindow(Gtk.ApplicationWindow):
     def _set_editor_enabled(self, enabled):
         self.title_input.set_sensitive(enabled)
         self.body_input.set_sensitive(enabled)
+        self.edit_button.set_sensitive(enabled)
         if not enabled:
+            self.editing = False
             self.loading = True
             self.title_input.set_text("")
             self.body_buffer.set_text("")
             self.timestamp.set_label("")
             self.loading = False
+            self.title_input.set_editable(False)
+            self.body_input.set_editable(False)
+            self.edit_button.set_label("Edit")
 
     def select_note(self, note, refresh=True):
         if self.selected and self.selected != note["id"]:
             self._cancel_save()
             self.save()
+        elif self.selected == note["id"] and self.editing:
+            self._cancel_save()
+            self.save()
         self.selected = note["id"]
+        self.editing = False
         self.loading = True
         self.title_input.set_text(note["title"])
         self.body_buffer.set_text(note["body"])
         self.timestamp.set_label(f"Updated {note['updated']} · UTC")
         self.loading = False
+        self.title_input.set_editable(False)
+        self.body_input.set_editable(False)
+        self.edit_button.set_label("Edit")
         self._set_editor_enabled(True)
         if refresh:
             self.refresh()
 
     def _schedule_save(self, *_):
-        if not self.loading and self.selected:
+        if not self.loading and self.selected and self.editing:
             self._cancel_save()
             self.save_source = GLib.timeout_add(450, self._save_timeout)
 
@@ -233,23 +249,45 @@ class NoteringWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def save(self):
-        if not self.selected:
+        if not self.selected or not self.editing:
             return
         note = next((item for item in self.store.all() if item["id"] == self.selected), None)
         if not note:
             return
         body = self.body_buffer.get_text(*self.body_buffer.get_bounds(), True)
-        note.update(title=self.title_input.get_text().strip() or "Untitled",
-                    body=body, updated=utc_now())
-        self.store.put(note)
-        self.timestamp.set_label(f"Updated {note['updated']} · UTC")
-        self.sync.broadcast()
+        title = self.title_input.get_text().strip() or "Untitled"
+        if (title, body) == (note["title"], note["body"]):
+            return
+        note.update(title=title, body=body, updated=utc_now())
+        if self.store.put(note):
+            self.timestamp.set_label(f"Updated {note['updated']} · UTC")
+            self.sync.broadcast()
+            self.refresh()
+
+    def toggle_edit(self, *_):
+        if not self.selected:
+            return
+        if self.editing:
+            self._cancel_save()
+            self.save()
+            self.editing = False
+            self.title_input.set_editable(False)
+            self.body_input.set_editable(False)
+            self.edit_button.set_label("Edit")
+        else:
+            self.editing = True
+            self.title_input.set_editable(True)
+            self.body_input.set_editable(True)
+            self.edit_button.set_label("Done")
+            self.title_input.grab_focus()
 
     def new_note(self, *_):
         self._cancel_save()
+        self.save()
         note = self.store.create()
         self.sync.broadcast()
         self.select_note(note, refresh=False)
+        self.toggle_edit()
         self.refresh()
 
     def delete_note(self, *_):
