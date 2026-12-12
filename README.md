@@ -12,7 +12,7 @@ The Windows and Android builds are produced by GitHub Actions on pushes to `main
 
 ## Run from Python
 
-Python 3.10 or newer is required for desktop and terminal use. The GUI uses Tkinter and the terminal interface uses curses.
+Python 3.10 or newer is required for desktop and terminal use. Linux uses GTK 4 for the GUI, Windows uses Tkinter, and the terminal interface uses curses.
 
 ```sh
 python3 notering.py
@@ -25,7 +25,7 @@ Android uses the Kivy interface in `notering_android.py`; `android/buildozer.spe
 
 ## Peer sync
 
-The desktop apps automatically discover other running desktop Notering apps on the same local network. Choose a discovered peer in **Connect peer** to start syncing, or enter an address manually. Discovery advertises only the device name and TCP port over local-network multicast; notes sync only after you connect. Discovery uses UDP port `47474`, and sync uses TCP port `47473` by default. The Android app can connect by entering an address.
+Desktop and Android apps automatically discover running Notering peers on the same local network. Choose a discovered peer in **Connect peer** to start syncing, or enter an address manually. The terminal interface lists discovered peers with `p` and exits with `q`. Discovery advertises only the device name and TCP port over local-network multicast and broadcast; notes sync only after you connect. Discovery uses UDP port `47474`, and sync uses TCP port `47473` by default.
 
 You can also pass a peer address in the terminal:
 
@@ -34,7 +34,7 @@ python3 notering.py --peer 192.168.1.42:47473
 python3 notering.py --tui --peer 192.168.1.42:47473
 ```
 
-Both devices must be able to reach each other over TCP. Allow inbound port `47473` and local-network multicast on UDP port `47474` in the host firewall, or choose another sync port with `--listen`; connect to custom ports with `host:port`. Discovery is local-network only; peers outside the LAN need a reachable address and manual connection. This is direct peer sync and does not use a relay service. Android may pause sync while the app is backgrounded.
+Both devices must be able to reach each other over TCP. Allow inbound port `47473` and local-network multicast/broadcast on UDP port `47474` in the host firewall, or choose another sync port with `--listen`; connect to custom ports with `host:port`. Discovery is local-network only; peers outside the LAN need a reachable address and manual connection. This is direct peer sync and does not use a relay service. Android may pause sync while the app is backgrounded.
 
 Each install stores its database locally. On desktop the path is `~/.local/share/notering/notes.sqlite3`; set `NOTERING_DB` to choose another path. Android uses its app data directory. Conflicting edits use the latest UTC timestamp, and deletions sync as tombstones.
 

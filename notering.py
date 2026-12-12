@@ -124,19 +124,24 @@ class Sync:
 
     def _discover_loop(self, port):
         group = socket.inet_aton(self.DISCOVERY_GROUP)
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
-                            group + socket.inet_aton("0.0.0.0"))
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-            sock.bind(("", self.DISCOVERY_PORT))
-            sock.settimeout(1)
-        except OSError:
-            try: sock.close()
-            except (OSError, UnboundLocalError): pass
-            return
+        while True:
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.bind(("", self.DISCOVERY_PORT))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                group + socket.inet_aton("0.0.0.0"))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                sock.settimeout(1)
+                break
+            except OSError:
+                if sock:
+                    try: sock.close()
+                    except OSError: pass
+                time.sleep(5)
 
         next_announce = 0
         while True:
@@ -145,8 +150,9 @@ class Sync:
                 packet = json.dumps({"type": "notering-discovery", "version": 1,
                                      "id": self.instance_id, "name": socket.gethostname(),
                                      "port": port}, separators=(",", ":")).encode()
-                try: sock.sendto(packet, (self.DISCOVERY_GROUP, self.DISCOVERY_PORT))
-                except OSError: pass
+                for destination in (self.DISCOVERY_GROUP, "255.255.255.255"):
+                    try: sock.sendto(packet, (destination, self.DISCOVERY_PORT))
+                    except OSError: pass
                 next_announce = now + 3
             try:
                 packet, address = sock.recvfrom(2048)
@@ -156,10 +162,11 @@ class Sync:
                         and peer.get("id") != self.instance_id and 1 <= peer_port <= 65535):
                     key = (address[0], peer_port)
                     with self._discovery_lock:
-                        self._discovered[key] = (str(peer.get("name") or address[0]), now)
+                        name = str(peer.get("name") or address[0])[:128]
+                        self._discovered[key] = (name, time.monotonic())
             except socket.timeout:
                 pass
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, AttributeError):
                 continue
             with self._discovery_lock:
                 self._discovered = {key: value for key, value in self._discovered.items()
@@ -274,6 +281,8 @@ class Gui:
         tk.Label(toolbar, text="Notering", bg=PANEL, fg=FG, font=("monospace", 16, "bold")).pack(side="left")
         tk.Button(toolbar, text="+ New", command=self.new, bg=ACCENT, fg=BG, relief="flat", padx=12).pack(side="right")
         tk.Button(toolbar, text="Connect peer", command=self.connect, bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
+        tk.Button(toolbar, text="Quit", command=self.quit_app, bg=FIELD, fg=FG,
+                  relief="flat", padx=12).pack(side="right", padx=8)
         if sys.platform == "win32":
             tk.Button(toolbar, text="Firewall", command=self.open_firewall_panel,
                       bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
@@ -289,6 +298,8 @@ class Gui:
         self.title.bind("<KeyRelease>", self.schedule_save)
         self.text = tk.Text(self.editor, bg=FIELD, fg=FG, insertbackground=FG, selectbackground="#3b4b68", relief="flat", wrap="word", undo=True, padx=14, pady=14, font=("monospace", 11))
         self.text.pack(fill="both", expand=True, padx=18, pady=(0,10)); self.text.bind("<KeyRelease>", self.schedule_save)
+        self.title.config(state="disabled")
+        self.text.config(state="disabled")
         footer = tk.Frame(self.editor, bg=PANEL); footer.pack(fill="x", padx=18, pady=(0,14))
         self.timestamp = tk.Label(footer, text="", bg=PANEL, fg=MUTED); self.timestamp.pack(side="left")
         tk.Button(footer, text="Delete", command=self.delete, bg=FIELD, fg=MUTED, relief="flat").pack(side="right")
@@ -299,10 +310,18 @@ class Gui:
         for w in self.listing.winfo_children(): w.destroy()
         for n in notes:
             active = self.selected == n["id"]
-            btn = self.tk.Button(self.listing, text=(n["title"] or "Untitled")+"\n"+n["updated"].replace("T", " ")[:16]+" UTC", anchor="w", justify="left", command=lambda x=n:self.select(x), bg=FIELD if active else PANEL, fg=FG if active else MUTED, relief="flat", padx=12, pady=10)
+            btn = self.tk.Button(self.listing, text=(n["title"] or "Untitled")+"\n"+n["updated"].replace("T", " ")[:19]+" UTC", anchor="w", justify="left", command=lambda x=n:self.select(x), bg=FIELD if active else PANEL, fg=FG if active else MUTED, relief="flat", padx=12, pady=10)
             btn.pack(fill="x", pady=2)
-        if self.selected and not any(n["id"] == self.selected for n in notes): self.selected = None
-        if not self.selected and notes: self.select(notes[0], refresh=False)
+        if self.selected and not any(n["id"] == self.selected for n in notes):
+            self.selected = None
+        if not self.selected:
+            self.title.config(state="normal")
+            self.text.config(state="normal")
+            self.title.delete(0, "end")
+            self.text.delete("1.0", "end")
+            self.timestamp.config(text="")
+            self.title.config(state="disabled")
+            self.text.config(state="disabled")
         if not self.sync.server:
             try:
                 host, port = self.sync.listen()
@@ -310,8 +329,14 @@ class Gui:
             except OSError: self.status.config(text="●  Local · peer listener unavailable", fg=MUTED)
 
     def select(self, n, refresh=True):
-        if self.selected and self.selected != n["id"]: self.save()
+        if self.selected and self.selected != n["id"]:
+            if self.saving:
+                self.root.after_cancel(self.saving)
+                self.saving = None
+            self.save()
         self.selected = n["id"]
+        self.title.config(state="normal")
+        self.text.config(state="normal")
         self.title.delete(0, "end"); self.title.insert(0, n["title"])
         self.text.delete("1.0", "end"); self.text.insert("1.0", n["body"])
         self.timestamp.config(text=f"Updated {n['updated']} · UTC")
@@ -331,14 +356,27 @@ class Gui:
     def _save_refresh(self): self.saving = None; self.save()
 
     def new(self):
-        self.save(); n = self.store.create(); self.sync.broadcast(); self.selected = n["id"]; self.refresh()
+        n = self.store.create()
+        self.select(n, refresh=False)
+        self.sync.broadcast()
+        self.refresh()
 
     def delete(self):
         if not self.selected: return
+        if self.saving:
+            self.root.after_cancel(self.saving)
+            self.saving = None
         n = next((x for x in self.store.all() if x["id"] == self.selected), None)
         if n:
             n.update(deleted=1, updated=utc_now()); self.store.put(n); self.sync.broadcast()
         self.selected = None; self.refresh()
+
+    def quit_app(self):
+        if self.saving:
+            self.root.after_cancel(self.saving)
+            self.saving = None
+        self.save()
+        self.root.destroy()
 
     def connect(self):
         tk = self.tk
@@ -458,35 +496,63 @@ def tui(store, sync):
     import curses
     def draw(stdscr):
         curses.curs_set(1); curses.use_default_colors(); stdscr.keypad(True)
-        idx = 0; editing = False; notes = []
+        idx = -1; notes = []
         while True:
             notes = sorted((n for n in store.all() if not n["deleted"]), key=lambda n:n["updated"], reverse=True)
-            if idx >= len(notes): idx = max(0, len(notes)-1)
+            if not notes: idx = -1
+            elif idx >= len(notes): idx = len(notes)-1
             stdscr.erase(); h,w = stdscr.getmaxyx()
             stdscr.addstr(0,0," Notering  ·  ONLINE NOTES · UTC ", curses.A_REVERSE)
             stdscr.addstr(1,0,"─"*max(1,w-1))
             split = min(30, max(16, w//3))
-            for i,n in enumerate(notes[:h-5]):
+            for i,n in enumerate(notes[:max(0,(h-5)//2)]):
+                row=2+i*2
                 label = (n["title"] or "Untitled")[:split-3]
-                stdscr.addnstr(i+2,1,label,split-2,curses.A_REVERSE if i==idx else 0)
+                stdscr.addnstr(row,1,label,split-2,curses.A_REVERSE if i==idx else 0)
+                stdscr.addnstr(row+1,3,n["updated"][11:19]+" UTC",max(1,split-4),curses.A_DIM)
             stdscr.addstr(1,split,"│")
-            if notes:
+            if 0 <= idx < len(notes):
                 n=notes[idx]
                 stdscr.addnstr(2,split+2,n["title"],max(1,w-split-4),curses.A_BOLD)
-                stdscr.addnstr(3,split+2,n["updated"]+" UTC",max(1,w-split-4),curses.A_DIM)
+                stdscr.addnstr(3,split+2,n["updated"].replace("T", " ")[:19]+" UTC",max(1,w-split-4),curses.A_DIM)
                 lines=n["body"].splitlines()
                 for j,line in enumerate(lines[:max(0,h-7)]): stdscr.addnstr(j+5,split+2,line,max(1,w-split-4))
-            stdscr.addstr(h-2,0,"n new  e edit  d delete  ↑↓ select  q quit  ·  Ctrl+S sync",curses.A_DIM)
+            else:
+                stdscr.addnstr(2,split+2,"No note selected",max(1,w-split-4),curses.A_DIM)
+            peer_count = len(sync.discovered_peers())
+            stdscr.addnstr(h-2,0,f"n new  e edit  d delete  ↑↓ select  p peers ({peer_count})  q quit  ·  Ctrl+S sync",max(1,w-1),curses.A_DIM)
             try: stdscr.refresh(); key=stdscr.getch()
             except curses.error: continue
             if key in (ord('q'), 27): break
             if key in (ord('n'),ord('N')):
                 n=store.create(); sync.broadcast(); notes.append(n); idx=len(notes)-1
-            elif key in (curses.KEY_UP,ord('k')): idx=max(0,idx-1)
-            elif key in (curses.KEY_DOWN,ord('j')): idx=min(len(notes)-1,idx+1)
-            elif key in (ord('d'),ord('D')) and notes:
+            elif key in (curses.KEY_UP,ord('k')) and notes: idx=max(0,idx-1)
+            elif key in (curses.KEY_DOWN,ord('j')) and notes: idx=min(len(notes)-1,idx+1)
+            elif key in (ord('p'),ord('P')):
+                peers=sync.discovered_peers()
+                if peers:
+                    peer_idx=0
+                    while True:
+                        stdscr.erase()
+                        stdscr.addnstr(0,0,"Connect to a discovered peer · ↑↓ select · Enter connect · Esc cancel",max(1,w-1),curses.A_BOLD)
+                        for peer_i,peer in enumerate(peers[:max(1,h-2)]):
+                            label=f"{peer['name']}  ·  {peer['host']}:{peer['port']}"
+                            stdscr.addnstr(peer_i+2,1,label,max(1,w-2),curses.A_REVERSE if peer_i==peer_idx else 0)
+                        stdscr.refresh(); peer_key=stdscr.getch()
+                        if peer_key in (27,ord('q')): break
+                        if peer_key in (curses.KEY_UP,ord('k')): peer_idx=max(0,peer_idx-1)
+                        elif peer_key in (curses.KEY_DOWN,ord('j')): peer_idx=min(min(len(peers),max(1,h-2))-1,peer_idx+1)
+                        elif peer_key in (10,13,curses.KEY_ENTER):
+                            peer=peers[peer_idx]
+                            sync.connect(f"{peer['host']}:{peer['port']}")
+                            break
+                else:
+                    stdscr.addnstr(h-1,0,"No peers discovered yet",max(1,w-1),curses.A_DIM)
+                    stdscr.refresh(); time.sleep(1)
+            elif key in (ord('d'),ord('D')) and 0 <= idx < len(notes):
                 n=notes[idx]; n.update(deleted=1,updated=utc_now()); store.put(n); sync.broadcast()
-            elif key in (ord('e'),ord('E')) and notes:
+                idx=-1
+            elif key in (ord('e'),ord('E')) and 0 <= idx < len(notes):
                 n=notes[idx]
                 stdscr.addstr(h-1,0,"Title: "); curses.echo(); title=stdscr.getstr(h-1,7,max(1,w-8)).decode(errors="replace"); curses.noecho()
                 stdscr.addstr(h-1,0,"Body: "); curses.echo(); body=stdscr.getstr(h-1,6,max(1,w-7)).decode(errors="replace"); curses.noecho()

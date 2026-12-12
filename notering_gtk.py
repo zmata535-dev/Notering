@@ -81,10 +81,13 @@ class NoteringWindow(Gtk.ApplicationWindow):
         new = Gtk.Button(label="+ New")
         new.add_css_class("primary")
         new.connect("clicked", self.new_note)
+        quit_button = Gtk.Button(label="Quit")
+        quit_button.connect("clicked", lambda *_: self.close())
         toolbar.append(title)
         toolbar.append(spacer)
         toolbar.append(connect)
         toolbar.append(new)
+        toolbar.append(quit_button)
         self.clock_label = Gtk.Label(label=clock_header_text(), xalign=0)
         self.clock_label.add_css_class("muted")
         header.append(toolbar)
@@ -156,7 +159,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         notes = self._notes()
         self._clear_note_list()
         for note in notes:
-            label = f"{note['title'] or 'Untitled'}\n{note['updated'].replace('T', ' ')[:16]} UTC"
+            label = f"{note['title'] or 'Untitled'}\n{note['updated'].replace('T', ' ')[:19]} UTC"
             note_label = Gtk.Label(label=label, xalign=0)
             note_label.set_justify(Gtk.Justification.LEFT)
             note_label.set_ellipsize(Pango.EllipsizeMode.END)
@@ -170,9 +173,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
 
         if self.selected and not any(note["id"] == self.selected for note in notes):
             self.selected = None
-        if not self.selected and notes:
-            self.select_note(notes[0], refresh=False)
-        elif not self.selected:
+        if not self.selected:
             self._set_editor_enabled(False)
 
         server = self.sync.server
@@ -246,10 +247,9 @@ class NoteringWindow(Gtk.ApplicationWindow):
 
     def new_note(self, *_):
         self._cancel_save()
-        self.save()
         note = self.store.create()
         self.sync.broadcast()
-        self.selected = note["id"]
+        self.select_note(note, refresh=False)
         self.refresh()
 
     def delete_note(self, *_):

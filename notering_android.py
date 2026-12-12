@@ -32,12 +32,26 @@ class NoteringAndroidApp(App):
         self.store = Store(Path(self.user_data_dir) / "notes.sqlite3")
         self.sync = Sync(self.store)
         self.sync.on_change = lambda: Clock.schedule_once(lambda _dt: self.refresh_list())
+        self.multicast_lock = None
+        try:
+            from jnius import autoclass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            wifi = PythonActivity.mActivity.getApplicationContext().getSystemService(
+                Context.WIFI_SERVICE)
+            self.multicast_lock = wifi.createMulticastLock("Notering-peer-discovery")
+            self.multicast_lock.setReferenceCounted(False)
+            self.multicast_lock.acquire()
+        except Exception:
+            self.multicast_lock = None
         try:
             _, port = self.sync.listen()
             self.peer_state = f"Listening · {socket.gethostname()}:{port}"
         except OSError:
             self.peer_state = "Peer listener unavailable"
         self.selected_id = None
+        self.loading_note = False
         root = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
         root.canvas.before.clear()
         from kivy.graphics import Color, Rectangle
@@ -50,8 +64,10 @@ class NoteringAndroidApp(App):
         title = Label(text="[b]Notering[/b]", markup=True, color=FG,
                       font_name="/system/fonts/DroidSansMono.ttf", halign="left")
         header.add_widget(title)
-        for label, action in (("+ New", self.new_note), ("Connect", self.connect_peer)):
-            button = Button(text=label, size_hint_x=None, width=dp(92),
+        for label, action in (("+ New", self.new_note), ("Connect", self.connect_peer),
+                              ("Quit", self.quit_app)):
+            button = Button(text=label, size_hint_x=None,
+                            width=dp(76 if label == "Quit" else 88),
                             background_normal="", background_color=FIELD, color=FG,
                             font_name="/system/fonts/DroidSansMono.ttf")
             button.bind(on_release=lambda _button, cb=action: cb())
@@ -104,6 +120,7 @@ class NoteringAndroidApp(App):
 
     def _update_clock_header(self, _dt):
         self.clock_label.text = clock_header_text("\n")
+        return True
 
     def _update_bg(self, widget, _value):
         self.bg_rect.pos, self.bg_rect.size = widget.pos, widget.size
@@ -117,7 +134,7 @@ class NoteringAndroidApp(App):
         notes = self.notes()
         for note in notes:
             selected = note["id"] == self.selected_id
-            button = Button(text=f"{note['title'] or 'Untitled'}   ·   {note['updated'][:16]} UTC",
+            button = Button(text=f"{note['title'] or 'Untitled'}   ·   {note['updated'].replace('T', ' ')[:19]} UTC",
                             size_hint_y=None, height=dp(40), background_normal="",
                             background_color=ACCENT if selected else PANEL,
                             color=BG if selected else FG, halign="left",
@@ -126,18 +143,34 @@ class NoteringAndroidApp(App):
             self.notes_box.add_widget(button)
         if self.selected_id and not any(n["id"] == self.selected_id for n in notes):
             self.selected_id = None
-        if not self.selected_id and notes:
-            self.select_note(notes[0])
+        if not self.selected_id:
+            self.loading_note = True
+            self.title_input.text = ""
+            self.body_input.text = ""
+            self.title_input.disabled = True
+            self.body_input.disabled = True
+            self.updated_label.text = "Select a note"
+            self.loading_note = False
+        else:
+            self.title_input.disabled = False
+            self.body_input.disabled = False
 
     def select_note(self, note):
+        if getattr(self, "save_event", None):
+            self.save_event.cancel()
+            self.save_event = None
         self.save_note()
         self.selected_id = note["id"]
+        self.loading_note = True
         self.title_input.text = note["title"]
         self.body_input.text = note["body"]
         self.updated_label.text = f"Updated {note['updated']} · UTC"
+        self.loading_note = False
         self.refresh_list()
 
     def schedule_save(self, *_):
+        if self.loading_note:
+            return
         if getattr(self, "save_event", None):
             self.save_event.cancel()
         self.save_event = Clock.schedule_once(lambda _dt: self.save_note(), 0.5)
@@ -155,9 +188,17 @@ class NoteringAndroidApp(App):
         self.sync.broadcast()
 
     def new_note(self):
+        if getattr(self, "save_event", None):
+            self.save_event.cancel()
+            self.save_event = None
         self.save_note()
         note = self.store.create()
         self.selected_id = note["id"]
+        self.loading_note = True
+        self.title_input.text = note["title"]
+        self.body_input.text = note["body"]
+        self.updated_label.text = f"Updated {note['updated']} · UTC"
+        self.loading_note = False
         self.refresh_list()
         self.sync.broadcast()
 
@@ -172,20 +213,74 @@ class NoteringAndroidApp(App):
 
     def connect_peer(self):
         layout = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
+        peers_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
+        peers_box.bind(minimum_height=peers_box.setter("height"))
+        peer_scroll = ScrollView(size_hint_y=None, height=dp(130), do_scroll_x=False)
+        peer_scroll.add_widget(peers_box)
+        layout.add_widget(Label(text="Nearby peers", size_hint_y=None, height=dp(24),
+                                color=FG, font_name="/system/fonts/DroidSansMono.ttf",
+                                halign="left"))
+        layout.add_widget(peer_scroll)
         address = TextInput(hint_text="host or host:port", multiline=False,
                             font_name="/system/fonts/DroidSansMono.ttf")
         layout.add_widget(address)
         button = Button(text="Connect", size_hint_y=None, height=dp(44),
                         font_name="/system/fonts/DroidSansMono.ttf")
-        popup = Popup(title="Connect peer", content=layout, size_hint=(0.9, None), height=dp(170))
-        def connect(*_):
-            if address.text.strip():
-                self.sync.connect(address.text.strip())
-                self.peer_label.text = f"Connecting to {address.text.strip()} · TCP 47473"
+        popup = Popup(title="Connect peer", content=layout, size_hint=(0.9, None), height=dp(340))
+
+        def connect_address(peer):
+            self.sync.connect(peer)
+            self.peer_label.text = f"Connecting to {peer} · TCP"
             popup.dismiss()
-        button.bind(on_release=connect)
+
+        def refresh_peers(_dt=0):
+            if not popup.parent:
+                return False
+            peers_box.clear_widgets()
+            found = self.sync.discovered_peers()
+            if not found:
+                peers_box.add_widget(Label(
+                    text="Searching for Notering peers…", size_hint_y=None, height=dp(34),
+                    color=FG, font_name="/system/fonts/DroidSansMono.ttf", halign="left"))
+            for peer in found:
+                peer_address = f"{peer['host']}:{peer['port']}"
+                peer_button = Button(
+                    text=f"{peer['name']} · {peer_address}", size_hint_y=None, height=dp(40),
+                    background_normal="", background_color=FIELD, color=FG,
+                    font_name="/system/fonts/DroidSansMono.ttf")
+                peer_button.bind(on_release=lambda _button, addr=peer_address:
+                                 connect_address(addr))
+                peers_box.add_widget(peer_button)
+            return True
+
+        def connect_manual(*_):
+            peer = address.text.strip()
+            if peer:
+                connect_address(peer)
+
+        def stop_refresh(*_):
+            refresh_event.cancel()
+
+        button.bind(on_release=connect_manual)
+        popup.bind(on_dismiss=stop_refresh)
         layout.add_widget(button)
         popup.open()
+        refresh_peers()
+        refresh_event = Clock.schedule_interval(refresh_peers, 2)
+
+    def quit_app(self):
+        self.stop()
+
+    def on_stop(self):
+        if getattr(self, "save_event", None):
+            self.save_event.cancel()
+            self.save_event = None
+        self.save_note()
+        if self.multicast_lock:
+            try:
+                self.multicast_lock.release()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
