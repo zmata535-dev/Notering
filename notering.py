@@ -228,12 +228,17 @@ class Gui:
             import ctypes
             from ctypes import wintypes
 
+            self.root.update_idletasks()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
             dwm = ctypes.WinDLL("dwmapi")
             set_attribute = dwm.DwmSetWindowAttribute
             set_attribute.argtypes = [wintypes.HWND, wintypes.DWORD,
                                       ctypes.c_void_p, wintypes.DWORD]
             set_attribute.restype = wintypes.HRESULT
-            hwnd = wintypes.HWND(self.root.winfo_id())
+            child_hwnd = wintypes.HWND(self.root.winfo_id())
+            hwnd = user32.GetAncestor(child_hwnd, 2) or child_hwnd
 
             def set_value(attribute, value):
                 return set_attribute(hwnd, attribute, ctypes.byref(value),
@@ -291,7 +296,7 @@ class Gui:
         for w in self.listing.winfo_children(): w.destroy()
         for n in notes:
             active = self.selected == n["id"]
-            btn = tk.Button(self.listing, text=(n["title"] or "Untitled")+"\n"+n["updated"].replace("T", " ")[:16]+" UTC", anchor="w", justify="left", command=lambda x=n:self.select(x), bg=FIELD if active else PANEL, fg=FG if active else MUTED, relief="flat", padx=12, pady=10)
+            btn = self.tk.Button(self.listing, text=(n["title"] or "Untitled")+"\n"+n["updated"].replace("T", " ")[:16]+" UTC", anchor="w", justify="left", command=lambda x=n:self.select(x), bg=FIELD if active else PANEL, fg=FG if active else MUTED, relief="flat", padx=12, pady=10)
             btn.pack(fill="x", pady=2)
         if self.selected and not any(n["id"] == self.selected for n in notes): self.selected = None
         if not self.selected and notes: self.select(notes[0], refresh=False)
