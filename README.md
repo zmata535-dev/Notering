@@ -19,7 +19,7 @@ python3 notering.py
 python3 notering.py --tui
 ```
 
-On Linux, the desktop GUI uses GTK 4 through PyGObject. Install GTK 4 and PyGObject from your distribution packages before running from source. Windows continues to use Tkinter.
+On Linux, the desktop GUI uses GTK 4 through PyGObject. Install GTK 4 and PyGObject from your distribution packages before running from source. Windows uses Tkinter for the app controls and DWM for the native dark window frame, with rounded corners on Windows 11.
 
 Android uses the Kivy interface in `notering_android.py`; `android/buildozer.spec` describes its APK build.
 

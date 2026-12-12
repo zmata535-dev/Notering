@@ -212,12 +212,50 @@ class Gui:
         self.root.minsize(720, 480)
         self.root.configure(bg=BG)
         self.root.option_add("*Font", ("monospace", 10))
+        self._apply_windows_dwm_frame()
         self.selected = None
         self.saving = None
         self._layout()
         self.sync.on_change = lambda: self.root.after(0, self.refresh)
         self.refresh()
         self._update_window_clock()
+
+    def _apply_windows_dwm_frame(self):
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            dwm = ctypes.WinDLL("dwmapi")
+            set_attribute = dwm.DwmSetWindowAttribute
+            set_attribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                      ctypes.c_void_p, wintypes.DWORD]
+            set_attribute.restype = wintypes.HRESULT
+            hwnd = wintypes.HWND(self.root.winfo_id())
+
+            def set_value(attribute, value):
+                return set_attribute(hwnd, attribute, ctypes.byref(value),
+                                     ctypes.sizeof(value)) == 0
+
+            enabled = wintypes.BOOL(True)
+            if not set_value(20, enabled):
+                # Older Windows 10 builds exposed the immersive dark frame as 19.
+                set_value(19, enabled)
+
+            def colorref(hex_color):
+                color = hex_color.lstrip("#")
+                red, green, blue = (int(color[index:index + 2], 16)
+                                    for index in (0, 2, 4))
+                return wintypes.DWORD(red | (green << 8) | (blue << 16))
+
+            set_value(35, colorref(PANEL))  # DWMWA_CAPTION_COLOR
+            set_value(36, colorref(FG))     # DWMWA_TEXT_COLOR
+            set_value(34, colorref(BG))     # DWMWA_BORDER_COLOR
+            set_value(33, wintypes.DWORD(2))  # DWMWCP_ROUND on Windows 11
+        except (AttributeError, OSError, TypeError, ValueError):
+            # Keep the app usable when DWM styling is unavailable.
+            return
 
     def _update_window_clock(self):
         self.root.title(window_clock_title())
