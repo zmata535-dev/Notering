@@ -213,6 +213,7 @@ class Gui:
         self.root.configure(bg=BG)
         self.root.option_add("*Font", ("monospace", 10))
         self._apply_windows_dwm_frame()
+        self.firewall_port = (sync.server.server_address[1] if sync.server else 47473)
         self.selected = None
         self.saving = None
         self._layout()
@@ -268,6 +269,9 @@ class Gui:
         tk.Label(header, text="ONLINE NOTES · UTC", bg=PANEL, fg=MUTED).pack(side="left", padx=18)
         tk.Button(header, text="+ New", command=self.new, bg=ACCENT, fg=BG, relief="flat", padx=12).pack(side="right")
         tk.Button(header, text="Connect peer", command=self.connect, bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
+        if sys.platform == "win32":
+            tk.Button(header, text="Firewall", command=self.open_firewall_panel,
+                      bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
         body = tk.Frame(self.root, bg=BG); body.pack(fill="both", expand=True, padx=16, pady=16)
         self.sidebar = tk.Frame(body, bg=PANEL, width=260); self.sidebar.pack(side="left", fill="y"); self.sidebar.pack_propagate(False)
         self.listing = tk.Frame(self.sidebar, bg=PANEL); self.listing.pack(fill="both", expand=True, padx=8, pady=8)
@@ -373,6 +377,72 @@ class Gui:
         tk.Button(dialog, text="Connect", command=connect_selected, bg=ACCENT, fg=BG,
                   relief="flat", padx=12).pack(anchor="e", padx=14, pady=(4, 14))
 
+    def open_firewall_panel(self):
+        import subprocess
+
+        tk = self.tk
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Notering Firewall Access")
+        dialog.transient(self.root)
+        dialog.configure(bg=PANEL)
+        dialog.resizable(False, False)
+        tk.Label(dialog, text="Private network access", bg=PANEL, fg=FG,
+                 font=("monospace", 12, "bold")).pack(anchor="w", padx=16, pady=(16, 8))
+        tk.Label(dialog,
+                 text=(f"TCP {self.firewall_port} for note sync\n"
+                       "UDP 47474 for peer discovery\n\n"
+                       "Rules are limited to the Private profile and local subnet."),
+                 bg=PANEL, fg=MUTED, justify="left", anchor="w").pack(
+                     fill="x", padx=16, pady=(0, 10))
+        status = tk.Label(dialog, text="Checking Windows Firewall…", bg=PANEL,
+                          fg=MUTED, justify="left", anchor="w")
+        status.pack(fill="x", padx=16, pady=8)
+        actions = tk.Frame(dialog, bg=PANEL)
+        actions.pack(fill="x", padx=16, pady=(8, 16))
+
+        def refresh_status():
+            command = (
+                "$names=@('Notering Peer Sync TCP','Notering Peer Discovery UDP'); "
+                "$rules=Get-NetFirewallRule -ErrorAction SilentlyContinue | "
+                "Where-Object {$_.DisplayName -in $names -and $_.Enabled -eq 'True'}; "
+                "if ($rules) {$rules | ForEach-Object {$_.DisplayName}}"
+            )
+            try:
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                    capture_output=True, text=True, timeout=12,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode:
+                    status.config(text="Could not read Windows Firewall rule status.")
+                    return
+                active = set(result.stdout.splitlines())
+                tcp = "enabled" if "Notering Peer Sync TCP" in active else "not enabled"
+                udp = "enabled" if "Notering Peer Discovery UDP" in active else "not enabled"
+                status.config(text=f"TCP sync: {tcp}\nUDP discovery: {udp}")
+            except (OSError, subprocess.SubprocessError):
+                status.config(text="Could not read Windows Firewall rule status.")
+
+        def request_rule_change(action):
+            try:
+                launched, error = _launch_elevated_firewall_helper(action, self.firewall_port)
+            except (OSError, AttributeError, TypeError, ValueError):
+                launched, error = False, 0
+            if launched:
+                status.config(text="Approve the Windows UAC prompt, then refresh status.")
+            elif error == 1223:
+                status.config(text="Firewall change canceled.")
+            else:
+                status.config(text="Could not request administrator approval.")
+
+        tk.Button(actions, text="Allow Notering", command=lambda: request_rule_change("allow"),
+                  bg=ACCENT, fg=BG, relief="flat", padx=10).pack(side="left")
+        tk.Button(actions, text="Remove rules", command=lambda: request_rule_change("remove"),
+                  bg=FIELD, fg=FG, relief="flat", padx=10).pack(side="left", padx=8)
+        tk.Button(actions, text="Refresh", command=refresh_status,
+                  bg=FIELD, fg=FG, relief="flat", padx=10).pack(side="right")
+        refresh_status()
+
     def run(self): self.root.mainloop()
 
 
@@ -417,12 +487,78 @@ def tui(store, sync):
     curses.wrapper(draw)
 
 
+def _manage_windows_firewall(action, tcp_port):
+    import subprocess
+
+    if not 1 <= tcp_port <= 65535:
+        return 2
+    rules = (
+        "Notering Peer Sync TCP",
+        "Notering Peer Discovery UDP",
+    )
+    if action == "allow":
+        commands = (
+            ["netsh", "advfirewall", "firewall", "add", "rule", f"name={rules[0]}",
+             "dir=in", "action=allow", "protocol=TCP", f"localport={tcp_port}",
+             "profile=private", "remoteip=localsubnet"],
+            ["netsh", "advfirewall", "firewall", "add", "rule", f"name={rules[1]}",
+             "dir=in", "action=allow", "protocol=UDP", "localport=47474",
+             "profile=private", "remoteip=localsubnet"],
+        )
+    elif action == "remove":
+        commands = tuple(["netsh", "advfirewall", "firewall", "delete", "rule",
+                          f"name={rule}"] for rule in rules)
+    else:
+        return 2
+
+    failure = 0
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            failure |= result.returncode
+        except OSError:
+            failure = 1
+    return failure
+
+
+def _launch_elevated_firewall_helper(action, tcp_port):
+    import ctypes
+    import subprocess
+    from ctypes import wintypes
+
+    if getattr(sys, "frozen", False):
+        executable = sys.executable
+        arguments = ["--firewall-helper", action, "--firewall-port", str(tcp_port)]
+    else:
+        executable = sys.executable
+        arguments = [str(Path(__file__).resolve()), "--firewall-helper", action,
+                     "--firewall-port", str(tcp_port)]
+    parameters = subprocess.list2cmdline(arguments)
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    shell.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                    wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+    shell.ShellExecuteW.restype = ctypes.c_void_p
+    result = shell.ShellExecuteW(None, "runas", executable, parameters, None, 0)
+    if not result or result <= 32:
+        return False, ctypes.get_last_error()
+    return True, 0
+
+
 def main():
     parser=argparse.ArgumentParser(description="Notering peer-to-peer notes")
     parser.add_argument("--tui",action="store_true",help="open terminal interface")
     parser.add_argument("--listen",type=int,default=47473,help="peer sync port")
     parser.add_argument("--peer",help="connect to host[:port]")
+    parser.add_argument("--firewall-helper",choices=("allow", "remove"),help=argparse.SUPPRESS)
+    parser.add_argument("--firewall-port",type=int,default=47473,help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.firewall_helper:
+        if sys.platform != "win32":
+            return 2
+        return _manage_windows_firewall(args.firewall_helper, args.firewall_port)
     store=Store(); sync=Sync(store)
     try: sync.listen(port=args.listen)
     except OSError: pass
@@ -434,4 +570,4 @@ def main():
     else:
         Gui(store,sync).run()
 
-if __name__ == "__main__": main()
+if __name__ == "__main__": raise SystemExit(main())
