@@ -1,0 +1,302 @@
+"""Native GTK 4 desktop front end for Linux Wayland and X11 sessions."""
+from __future__ import annotations
+
+import socket
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import GLib, Gtk, Pango
+
+from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, utc_now
+
+
+CSS = f"""
+window {{ background: {BG}; color: {FG}; font-family: monospace; font-size: 10pt; }}
+.panel {{ background: {PANEL}; border-radius: 8px; padding: 10px; }}
+.muted {{ color: {MUTED}; }}
+.app-title {{ font-size: 18pt; font-weight: bold; }}
+.status {{ color: {MUTED}; padding: 6px 2px; }}
+.online {{ color: #a6d189; }}
+entry, textview {{
+  background: {FIELD}; color: {FG}; border: 1px solid transparent;
+  border-radius: 5px; padding: 10px; caret-color: {FG};
+}}
+entry:focus, textview:focus {{ border-color: {ACCENT}; }}
+button {{
+  background: {FIELD}; color: {FG}; border: 0; border-radius: 5px;
+  padding: 8px 12px; min-height: 18px;
+}}
+button:hover {{ background: #303644; }}
+button.primary {{ background: {ACCENT}; color: {BG}; font-weight: bold; }}
+button.primary:hover {{ background: #c0d5ff; }}
+button.note.selected {{ background: {FIELD}; color: {FG}; }}
+scrolledwindow {{ border: 0; }}
+"""
+
+
+class NoteringWindow(Gtk.ApplicationWindow):
+    def __init__(self, application, store, sync):
+        super().__init__(application=application, title="Notering")
+        self.store = store
+        self.sync = sync
+        self.selected = None
+        self.loading = False
+        self.save_source = 0
+        self.set_default_size(980, 660)
+        self.set_size_request(720, 480)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self._build_ui()
+        self.sync.on_change = lambda: GLib.idle_add(self.refresh)
+        self.connect("close-request", self._close_request)
+        self.refresh()
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(8)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        title = Gtk.Label(label="Notering")
+        title.add_css_class("app-title")
+        title.set_xalign(0)
+        subtitle = Gtk.Label(label="ONLINE NOTES · UTC")
+        subtitle.add_css_class("muted")
+        spacer = Gtk.Box(hexpand=True)
+        connect = Gtk.Button(label="Connect peer")
+        connect.connect("clicked", self.connect_peer)
+        new = Gtk.Button(label="+ New")
+        new.add_css_class("primary")
+        new.connect("clicked", self.new_note)
+        header.append(title)
+        header.append(subtitle)
+        header.append(spacer)
+        header.append(connect)
+        header.append(new)
+        root.append(header)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.sidebar.add_css_class("panel")
+        self.sidebar.set_size_request(260, -1)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        self.note_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        scroll.set_child(self.note_list)
+        self.sidebar.append(scroll)
+        body.append(self.sidebar)
+
+        self.editor = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.editor.add_css_class("panel")
+        self.title_input = Gtk.Entry()
+        self.title_input.set_placeholder_text("Note title")
+        self.title_input.connect("changed", self._schedule_save)
+        self.editor.append(self.title_input)
+
+        text_scroll = Gtk.ScrolledWindow()
+        text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        text_scroll.set_vexpand(True)
+        self.body_input = Gtk.TextView()
+        self.body_input.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.body_buffer = self.body_input.get_buffer()
+        self.body_buffer.connect("changed", self._schedule_save)
+        text_scroll.set_child(self.body_input)
+        self.editor.append(text_scroll)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.timestamp = Gtk.Label(label="")
+        self.timestamp.add_css_class("muted")
+        self.timestamp.set_xalign(0)
+        footer.append(self.timestamp)
+        footer.append(Gtk.Box(hexpand=True))
+        delete = Gtk.Button(label="Delete")
+        delete.connect("clicked", self.delete_note)
+        footer.append(delete)
+        self.editor.append(footer)
+        body.append(self.editor)
+        body.set_vexpand(True)
+        root.append(body)
+
+        self.status = Gtk.Label(label="●  Local · share your address to sync")
+        self.status.add_css_class("status")
+        self.status.set_xalign(0)
+        root.append(self.status)
+        self.set_child(root)
+
+    def _notes(self):
+        return sorted((note for note in self.store.all() if not note["deleted"]),
+                      key=lambda note: note["updated"], reverse=True)
+
+    def _clear_note_list(self):
+        child = self.note_list.get_first_child()
+        while child:
+            following = child.get_next_sibling()
+            self.note_list.remove(child)
+            child = following
+
+    def refresh(self):
+        notes = self._notes()
+        self._clear_note_list()
+        for note in notes:
+            label = f"{note['title'] or 'Untitled'}\n{note['updated'].replace('T', ' ')[:16]} UTC"
+            note_label = Gtk.Label(label=label, xalign=0)
+            note_label.set_justify(Gtk.Justification.LEFT)
+            note_label.set_ellipsize(Pango.EllipsizeMode.END)
+            button = Gtk.Button(child=note_label)
+            button.add_css_class("note")
+            if note["id"] == self.selected:
+                button.add_css_class("selected")
+            button.set_halign(Gtk.Align.FILL)
+            button.connect("clicked", lambda _button, item=note: self.select_note(item))
+            self.note_list.append(button)
+
+        if self.selected and not any(note["id"] == self.selected for note in notes):
+            self.selected = None
+        if not self.selected and notes:
+            self.select_note(notes[0], refresh=False)
+        elif not self.selected:
+            self._set_editor_enabled(False)
+
+        server = self.sync.server
+        if server:
+            try:
+                host = socket.gethostbyname(socket.gethostname())
+                port = server.server_address[1]
+                self.status.set_label(f"●  Listening on {host}:{port} · connect a peer")
+                self.status.set_css_classes(["status", "online"])
+            except OSError:
+                self.status.set_label("●  Local · peer listener unavailable")
+        else:
+            try:
+                _, port = self.sync.listen()
+                self.status.set_label(f"●  Listening on {socket.gethostbyname(socket.gethostname())}:{port} · connect a peer")
+                self.status.set_css_classes(["status", "online"])
+            except OSError:
+                self.status.set_label("●  Local · peer listener unavailable")
+
+    def _set_editor_enabled(self, enabled):
+        self.title_input.set_sensitive(enabled)
+        self.body_input.set_sensitive(enabled)
+        if not enabled:
+            self.loading = True
+            self.title_input.set_text("")
+            self.body_buffer.set_text("")
+            self.timestamp.set_label("")
+            self.loading = False
+
+    def select_note(self, note, refresh=True):
+        if self.selected and self.selected != note["id"]:
+            self._cancel_save()
+            self.save()
+        self.selected = note["id"]
+        self.loading = True
+        self.title_input.set_text(note["title"])
+        self.body_buffer.set_text(note["body"])
+        self.timestamp.set_label(f"Updated {note['updated']} · UTC")
+        self.loading = False
+        self._set_editor_enabled(True)
+        if refresh:
+            self.refresh()
+
+    def _schedule_save(self, *_):
+        if not self.loading and self.selected:
+            self._cancel_save()
+            self.save_source = GLib.timeout_add(450, self._save_timeout)
+
+    def _cancel_save(self):
+        if self.save_source:
+            GLib.source_remove(self.save_source)
+            self.save_source = 0
+
+    def _save_timeout(self):
+        self.save_source = 0
+        self.save()
+        return GLib.SOURCE_REMOVE
+
+    def save(self):
+        if not self.selected:
+            return
+        note = next((item for item in self.store.all() if item["id"] == self.selected), None)
+        if not note:
+            return
+        body = self.body_buffer.get_text(*self.body_buffer.get_bounds(), True)
+        note.update(title=self.title_input.get_text().strip() or "Untitled",
+                    body=body, updated=utc_now())
+        self.store.put(note)
+        self.timestamp.set_label(f"Updated {note['updated']} · UTC")
+        self.sync.broadcast()
+
+    def new_note(self, *_):
+        self._cancel_save()
+        self.save()
+        note = self.store.create()
+        self.sync.broadcast()
+        self.selected = note["id"]
+        self.refresh()
+
+    def delete_note(self, *_):
+        if not self.selected:
+            return
+        self._cancel_save()
+        note = next((item for item in self.store.all() if item["id"] == self.selected), None)
+        if note:
+            note.update(deleted=1, updated=utc_now())
+            self.store.put(note)
+            self.sync.broadcast()
+        self.selected = None
+        self._set_editor_enabled(False)
+        self.refresh()
+
+    def connect_peer(self, *_):
+        dialog = Gtk.Dialog(title="Connect peer", transient_for=self, modal=True)
+        dialog.set_default_size(380, -1)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Connect", Gtk.ResponseType.OK)
+        content = dialog.get_content_area()
+        content.set_spacing(8)
+        content.set_margin_top(16)
+        content.set_margin_bottom(16)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+        content.append(Gtk.Label(label="Peer address (host or host:port)", xalign=0))
+        address = Gtk.Entry()
+        address.set_placeholder_text("192.168.1.42")
+        content.append(address)
+
+        def response(dialog, response_id):
+            peer = address.get_text().strip()
+            dialog.destroy()
+            if response_id == Gtk.ResponseType.OK and peer:
+                self.sync.connect(peer)
+                self.status.set_label(f"●  Connecting to {peer} · TCP 47473")
+
+        dialog.connect("response", response)
+        dialog.present()
+        address.grab_focus()
+
+    def _close_request(self, *_):
+        self._cancel_save()
+        self.save()
+        return False
+
+
+def run(store, sync):
+    application = Gtk.Application(application_id="org.notering.Notering")
+
+    def activate(app):
+        window = NoteringWindow(app, store, sync)
+        window.present()
+
+    application.connect("activate", activate)
+    return application.run([])

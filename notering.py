@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import socket
 import socketserver
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -127,9 +129,10 @@ class Sync:
 
 class Gui:
     def __init__(self, store, sync):
-        import tkinter as tk
+        import tkinter
+        self.tk = tkinter
         self.store, self.sync = store, sync
-        self.root = tk.Tk()
+        self.root = tkinter.Tk()
         self.root.title("Notering")
         self.root.geometry("980x660")
         self.root.minsize(720, 480)
@@ -142,6 +145,7 @@ class Gui:
         self.refresh()
 
     def _layout(self):
+        tk = self.tk
         header = tk.Frame(self.root, bg=PANEL, padx=18, pady=14); header.pack(fill="x")
         tk.Label(header, text="Notering", bg=PANEL, fg=FG, font=("monospace", 16, "bold")).pack(side="left")
         tk.Label(header, text="ONLINE NOTES · UTC", bg=PANEL, fg=MUTED).pack(side="left", padx=18)
@@ -268,7 +272,11 @@ def main():
     try: sync.listen(port=args.listen)
     except OSError: pass
     if args.peer: sync.connect(args.peer)
-    if args.tui: tui(store,sync)
-    else: Gui(store,sync).run()
+    if args.tui:
+        tui(store,sync)
+    elif sys.platform.startswith("linux"):
+        importlib.import_module("notering_gtk").run(store, sync)
+    else:
+        Gui(store,sync).run()
 
 if __name__ == "__main__": main()

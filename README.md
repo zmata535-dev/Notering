@@ -4,7 +4,7 @@ Notering is a peer-to-peer notes app. It includes a compact dark desktop GUI, a 
 
 ## Platforms
 
-- **Linux:** `dist/Notering` is the one-file executable built for x86_64 Linux. The desktop launcher uses this binary.
+- **Linux:** `dist/Notering` is the one-file executable built for x86_64 Linux. Its GTK 4 desktop GUI runs natively on Wayland and on X11; `--tui` opens the terminal interface. GTK 4 runtime libraries are required.
 - **Windows:** download the `Notering-Windows-x64` artifact from the latest successful [Actions build](https://github.com/zmata535-dev/Notering/actions). It contains `Notering.exe`.
 - **Android:** download `Notering-Android-APK` from the latest successful [Actions build](https://github.com/zmata535-dev/Notering/actions) and install the APK. Android allows local network access while Notering is open.
 
@@ -18,6 +18,8 @@ Python 3.10 or newer is required for desktop and terminal use. The GUI uses Tkin
 python3 notering.py
 python3 notering.py --tui
 ```
+
+On Linux, the desktop GUI uses GTK 4 through PyGObject. Install GTK 4 and PyGObject from your distribution packages before running from source. Windows continues to use Tkinter.
 
 Android uses the Kivy interface in `notering_android.py`; `android/buildozer.spec` describes its APK build.
 
