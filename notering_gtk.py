@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
-from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, utc_now, window_clock_title
+from notering import ACCENT, BG, FIELD, FG, MUTED, PANEL, clock_header_text, utc_now
 
 
 CSS = f"""
@@ -38,7 +38,7 @@ scrolledwindow {{ border: 0; }}
 
 class NoteringWindow(Gtk.ApplicationWindow):
     def __init__(self, application, store, sync):
-        super().__init__(application=application, title=window_clock_title())
+        super().__init__(application=application, title="Notering")
         self.store = store
         self.sync = sync
         self.selected = None
@@ -56,11 +56,11 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self._build_ui()
         self.sync.on_change = lambda: GLib.idle_add(self.refresh)
         self.connect("close-request", self._close_request)
-        GLib.timeout_add_seconds(1, self._update_window_clock)
+        GLib.timeout_add_seconds(1, self._update_clock_header)
         self.refresh()
 
-    def _update_window_clock(self):
-        self.set_title(window_clock_title())
+    def _update_clock_header(self):
+        self.clock_label.set_text(clock_header_text())
         return GLib.SOURCE_CONTINUE
 
     def _build_ui(self):
@@ -70,23 +70,25 @@ class NoteringWindow(Gtk.ApplicationWindow):
         root.set_margin_start(16)
         root.set_margin_end(16)
 
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         title = Gtk.Label(label="Notering")
         title.add_css_class("app-title")
         title.set_xalign(0)
-        subtitle = Gtk.Label(label="ONLINE NOTES · UTC")
-        subtitle.add_css_class("muted")
         spacer = Gtk.Box(hexpand=True)
         connect = Gtk.Button(label="Connect peer")
         connect.connect("clicked", self.connect_peer)
         new = Gtk.Button(label="+ New")
         new.add_css_class("primary")
         new.connect("clicked", self.new_note)
-        header.append(title)
-        header.append(subtitle)
-        header.append(spacer)
-        header.append(connect)
-        header.append(new)
+        toolbar.append(title)
+        toolbar.append(spacer)
+        toolbar.append(connect)
+        toolbar.append(new)
+        self.clock_label = Gtk.Label(label=clock_header_text(), xalign=0)
+        self.clock_label.add_css_class("muted")
+        header.append(toolbar)
+        header.append(self.clock_label)
         root.append(header)
 
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)

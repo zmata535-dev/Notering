@@ -15,7 +15,7 @@ from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
-from notering import Store, Sync, utc_now
+from notering import Store, Sync, clock_header_text, utc_now
 
 
 BG = (0.067, 0.075, 0.094, 1)
@@ -58,6 +58,15 @@ class NoteringAndroidApp(App):
             header.add_widget(button)
         root.add_widget(header)
 
+        self.clock_label = Label(text=clock_header_text("\n"), size_hint_y=None,
+                                 height=dp(40), color=FG,
+                                 font_name="/system/fonts/DroidSansMono.ttf",
+                                 font_size=dp(12), halign="left", valign="middle")
+        self.clock_label.bind(size=lambda label, size:
+                              setattr(label, "text_size", (size[0], None)))
+        root.add_widget(self.clock_label)
+        Clock.schedule_interval(self._update_clock_header, 1)
+
         self.peer_label = Label(text=self.peer_state, size_hint_y=None, height=dp(25),
                                 color=ACCENT, font_name="/system/fonts/DroidSansMono.ttf", halign="left")
         root.add_widget(self.peer_label)
@@ -92,6 +101,9 @@ class NoteringAndroidApp(App):
         root.add_widget(footer)
         self.refresh_list()
         return root
+
+    def _update_clock_header(self, _dt):
+        self.clock_label.text = clock_header_text("\n")
 
     def _update_bg(self, widget, _value):
         self.bg_rect.pos, self.bg_rect.size = widget.pos, widget.size

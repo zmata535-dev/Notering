@@ -25,12 +25,12 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def window_clock_title() -> str:
+def clock_header_text(separator=" · ") -> str:
     now = datetime.now().astimezone()
     local = now.strftime("%Y-%m-%d %H:%M:%S")
     zone = now.tzname() or "Local"
     utc = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    return f"Notering · UTC {utc} · Local {local} {zone}"
+    return f"UTC {utc}{separator}Local {local} {zone}"
 
 
 class Store:
@@ -207,7 +207,7 @@ class Gui:
         self.tk = tkinter
         self.store, self.sync = store, sync
         self.root = tkinter.Tk()
-        self.root.title(window_clock_title())
+        self.root.title("Notering")
         self.root.geometry("980x660")
         self.root.minsize(720, 480)
         self.root.configure(bg=BG)
@@ -219,7 +219,7 @@ class Gui:
         self._layout()
         self.sync.on_change = lambda: self.root.after(0, self.refresh)
         self.refresh()
-        self._update_window_clock()
+        self._update_clock_header()
 
     def _apply_windows_dwm_frame(self):
         if sys.platform != "win32":
@@ -263,20 +263,23 @@ class Gui:
             # Keep the app usable when DWM styling is unavailable.
             return
 
-    def _update_window_clock(self):
-        self.root.title(window_clock_title())
-        self.root.after(1000, self._update_window_clock)
+    def _update_clock_header(self):
+        self.clock_label.config(text=clock_header_text())
+        self.root.after(1000, self._update_clock_header)
 
     def _layout(self):
         tk = self.tk
-        header = tk.Frame(self.root, bg=PANEL, padx=18, pady=14); header.pack(fill="x")
-        tk.Label(header, text="Notering", bg=PANEL, fg=FG, font=("monospace", 16, "bold")).pack(side="left")
-        tk.Label(header, text="ONLINE NOTES · UTC", bg=PANEL, fg=MUTED).pack(side="left", padx=18)
-        tk.Button(header, text="+ New", command=self.new, bg=ACCENT, fg=BG, relief="flat", padx=12).pack(side="right")
-        tk.Button(header, text="Connect peer", command=self.connect, bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
+        header = tk.Frame(self.root, bg=PANEL, padx=18, pady=10); header.pack(fill="x")
+        toolbar = tk.Frame(header, bg=PANEL); toolbar.pack(fill="x")
+        tk.Label(toolbar, text="Notering", bg=PANEL, fg=FG, font=("monospace", 16, "bold")).pack(side="left")
+        tk.Button(toolbar, text="+ New", command=self.new, bg=ACCENT, fg=BG, relief="flat", padx=12).pack(side="right")
+        tk.Button(toolbar, text="Connect peer", command=self.connect, bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
         if sys.platform == "win32":
-            tk.Button(header, text="Firewall", command=self.open_firewall_panel,
+            tk.Button(toolbar, text="Firewall", command=self.open_firewall_panel,
                       bg=FIELD, fg=FG, relief="flat", padx=12).pack(side="right", padx=8)
+        self.clock_label = tk.Label(header, text=clock_header_text(), bg=PANEL, fg=MUTED,
+                                    anchor="w", pady=5)
+        self.clock_label.pack(fill="x")
         body = tk.Frame(self.root, bg=BG); body.pack(fill="both", expand=True, padx=16, pady=16)
         self.sidebar = tk.Frame(body, bg=PANEL, width=260); self.sidebar.pack(side="left", fill="y"); self.sidebar.pack_propagate(False)
         self.listing = tk.Frame(self.sidebar, bg=PANEL); self.listing.pack(fill="both", expand=True, padx=8, pady=8)
