@@ -33,6 +33,8 @@ NOTE_COLOR_PRESETS = (
     ("Sky", "#dceafa", "light"),
 )
 NOTE_COLOR_MAP = {color.lower(): name for name, color, _kind in NOTE_COLOR_PRESETS}
+PEER_OLDER = "#f4a261"
+PEER_NEWER = "#69aefc"
 
 
 def note_text_colors(background):
@@ -54,6 +56,16 @@ def note_text_colors(background):
     foreground = "#ffffff" if white_contrast >= black_contrast else "#171717"
     shadow = "#000000" if foreground == "#ffffff" else "#ffffff"
     return foreground, shadow
+
+
+def peer_note_status(local_note, remote_note):
+    if local_note is None:
+        return "New on peer", PEER_NEWER
+    if remote_note.get("updated", "") > local_note.get("updated", ""):
+        return "Peer newer", PEER_NEWER
+    if remote_note.get("updated", "") < local_note.get("updated", ""):
+        return "Peer older", PEER_OLDER
+    return "Same version", MUTED
 
 
 def utc_now() -> str:
@@ -122,14 +134,18 @@ class PeerHandler(socketserver.StreamRequestHandler):
         try:
             line = self.rfile.readline(8_000_001)
             packet = json.loads(line)
-            changed = False
             if packet.get("type") != "notering-sync" or packet.get("version") != 1: return
-            for item in packet.get("notes", [])[:10000]:
-                changed |= self.server.store.put(item)
+            notes = self.server.store.all()
+            if packet.get("mode") == "get":
+                note_id = packet.get("id")
+                notes = [note for note in notes if note["id"] == note_id]
+            else:
+                notes = [{key: note[key] for key in
+                          ("id", "title", "updated", "deleted", "origin", "color")}
+                         for note in notes]
             response = json.dumps({"type": "notering-sync", "version": 1,
-                                   "notes": self.server.store.all()}, separators=(",", ":")).encode()+b"\n"
+                                   "notes": notes}, separators=(",", ":")).encode()+b"\n"
             self.wfile.write(response)
-            if changed: self.server.on_change()
         except (OSError, ValueError, TypeError):
             return
 
@@ -141,9 +157,8 @@ class Sync:
     def __init__(self, store):
         self.store = store
         self.server = None
-        self.peers = set()
-        self.lock = threading.Lock()
         self.on_change = lambda: None
+        self.remote_notes = {}
         self.instance_id = uuid.uuid4().hex
         self._discovered = {}
         self._discovery_lock = threading.Lock()
@@ -220,35 +235,84 @@ class Sync:
         return [{"host": host, "port": port, "name": name}
                 for (host, port), (name, _seen) in sorted(peers)]
 
-    def connect(self, address, port=47473):
+    @staticmethod
+    def _parse_address(address, port=47473):
         host = address
         if ":" in address:
             host, portstr = address.rsplit(":", 1)
             port = int(portstr)
-        with self.lock: self.peers.add(f"{host}:{port}")
-        threading.Thread(target=self._sync, args=(host, port), daemon=True).start()
+        if not host or not 1 <= int(port) <= 65535:
+            raise ValueError("Enter a valid peer address")
+        return host, int(port), f"{host}:{int(port)}"
 
-    def _sync(self, host, port):
+    def connect(self, address, port=47473, on_result=None):
+        """Fetch a peer's notes for review without merging them locally."""
         try:
-            with socket.create_connection((host, port), timeout=3) as s:
-                s.settimeout(3)
-                payload = json.dumps({"type":"notering-sync", "version":1,
-                                      "notes":self.store.all()}, separators=(",", ":")).encode()+b"\n"
-                s.sendall(payload)
-                stream = s.makefile("rb")
-                packet = json.loads(stream.readline(8_000_001))
-                changed = False
-                for item in packet.get("notes", []): changed |= self.store.put(item)
-                if changed: self.on_change()
-        except (OSError, ValueError, TypeError):
-            pass
+            host, port, source = self._parse_address(address, port)
+        except ValueError as exc:
+            if on_result:
+                on_result(str(address), [], str(exc))
+                return
+            raise
+        threading.Thread(target=self._fetch_peer,
+                         args=(host, port, source, on_result), daemon=True).start()
 
-    def broadcast(self):
-        with self.lock: peers = list(self.peers)
-        for peer in peers:
-            host, port = peer.rsplit(":", 1)
-            threading.Thread(target=self._sync, args=(host, int(port)), daemon=True).start()
+    def _fetch_peer(self, host, port, source, on_result=None):
+        notes = []
+        error = None
+        try:
+            source, notes = self.fetch_peer_now(source)
+        except (OSError, ValueError, TypeError) as exc:
+            error = str(exc) or "Could not read notes from this peer"
+        if on_result:
+            on_result(source, notes, error)
 
+    def fetch_peer_now(self, address):
+        return self._request_peer(address, "list")
+
+    def fetch_peer_note_now(self, address, note_id):
+        source, notes = self._request_peer(address, "get", note_id)
+        if not notes:
+            raise ValueError("This note is no longer available on the peer")
+        return source, notes[0]
+
+    def _request_peer(self, address, mode, note_id=None):
+        host, port, source = self._parse_address(address)
+        with socket.create_connection((host, port), timeout=3) as connection:
+            connection.settimeout(3)
+            request = {"type": "notering-sync", "version": 1, "mode": mode, "notes": []}
+            if note_id is not None:
+                request["id"] = note_id
+            request = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+            connection.sendall(request)
+            packet = json.loads(connection.makefile("rb").readline(8_000_001))
+        if packet.get("type") != "notering-sync" or packet.get("version") != 1:
+            raise ValueError("Peer returned an invalid response")
+        notes = [note for note in packet.get("notes", [])[:10000] if isinstance(note, dict)]
+        if mode == "list":
+            self.remote_notes[source] = notes
+        return source, notes
+
+    def update_note_from_peer(self, address, note_id, on_result=None):
+        threading.Thread(target=self._update_note_from_peer,
+                         args=(address, note_id, on_result), daemon=True).start()
+
+    def _update_note_from_peer(self, address, note_id, on_result=None):
+        source, remote_note, changed, error = str(address), None, False, None
+        try:
+            source, remote_note = self.fetch_peer_note_now(address, note_id)
+            if not remote_note or remote_note.get("deleted"):
+                error = "This note is no longer available on the peer"
+            else:
+                changed = self.store.put(remote_note)
+                if changed:
+                    self.on_change()
+                else:
+                    error = "The local note is already as new or newer"
+        except (OSError, ValueError, TypeError) as exc:
+            error = str(exc) or "Could not update this note from the peer"
+        if on_result:
+            on_result(source, note_id, changed, remote_note, error)
 
 class Gui:
     def __init__(self, store, sync):
@@ -342,13 +406,23 @@ class Gui:
                               relief="flat", font=("monospace", 15), borderwidth=0)
         self.title.pack(fill="x", padx=18, pady=(18,10), ipady=10)
         self.title.bind("<KeyRelease>", self.schedule_save)
-        self.text = tk.Text(self.editor, bg=FIELD, fg=FG, insertbackground=FG,
+        self.body_area = tk.Frame(self.editor, bg=FIELD)
+        self.body_area.pack(fill="both", expand=True, padx=18, pady=(0,10))
+        self.text = tk.Text(self.body_area, bg=FIELD, fg=FG, insertbackground=FG,
                             selectbackground="#3b4b68", selectforeground="#ffffff",
                             highlightthickness=1, highlightbackground="#000000",
                             highlightcolor=ACCENT,
                             relief="flat", wrap="word", undo=True, padx=14, pady=14,
                             font=("monospace", 11))
-        self.text.pack(fill="both", expand=True, padx=18, pady=(0,10)); self.text.bind("<KeyRelease>", self.schedule_save)
+        self.text.pack(fill="both", expand=True)
+        self.text.bind("<KeyRelease>", self.schedule_save)
+        self.empty_state = tk.Label(
+            self.body_area, text="Select one of the notes or create a new one with + New",
+            bg=FIELD, fg=MUTED, font=("monospace", 18, "bold"), justify="center",
+            wraplength=480)
+        self.empty_state.place(relx=0.5, rely=0.5, anchor="center")
+        self.body_area.bind("<Configure>", lambda event: self.empty_state.config(
+            wraplength=max(180, event.width - 48)))
         self.title.config(state="disabled")
         self.text.config(state="disabled")
         footer = tk.Frame(self.editor, bg=PANEL); footer.pack(fill="x", padx=18, pady=(0,14))
@@ -399,7 +473,9 @@ class Gui:
             self.edit_button.config(text="Edit", state="disabled")
             self.color_button.config(state="disabled")
             self._apply_note_colors(DEFAULT_NOTE_COLOR)
+            self.empty_state.place(relx=0.5, rely=0.5, anchor="center")
         else:
+            self.empty_state.place_forget()
             note = next((item for item in notes if item["id"] == self.selected), None)
             if note:
                 self._apply_note_colors(note.get("color", DEFAULT_NOTE_COLOR))
@@ -422,6 +498,7 @@ class Gui:
             self.save()
         self.selected = n["id"]
         self.editing = False
+        self.empty_state.place_forget()
         self.edit_button.config(text="Edit", state="normal")
         self.color_button.config(state="normal")
         self.title.config(state="normal")
@@ -450,7 +527,6 @@ class Gui:
         if self.store.put(note):
             self._apply_note_colors(color)
             self.timestamp.config(text=f"Updated {note['updated']} · UTC")
-            self.sync.broadcast()
             self.refresh()
 
     def save(self):
@@ -463,7 +539,6 @@ class Gui:
         n.update(title=title, body=body, updated=utc_now())
         if self.store.put(n):
             self.timestamp.config(text=f"Updated {n['updated']} · UTC")
-            self.sync.broadcast()
             self.refresh()
 
     def toggle_edit(self):
@@ -502,7 +577,6 @@ class Gui:
         self.title.config(state="normal")
         self.text.config(state="normal")
         self.edit_button.config(text="Done", state="normal")
-        self.sync.broadcast()
         self.refresh()
 
     def delete(self):
@@ -513,7 +587,7 @@ class Gui:
         self.editing = False
         n = next((x for x in self.store.all() if x["id"] == self.selected), None)
         if n:
-            n.update(deleted=1, updated=utc_now()); self.store.put(n); self.sync.broadcast()
+            n.update(deleted=1, updated=utc_now()); self.store.put(n)
         self.selected = None; self.refresh()
 
     def quit_app(self):
@@ -525,6 +599,8 @@ class Gui:
 
     def connect(self):
         tk = self.tk
+        if self.editing:
+            self.toggle_edit()
         dialog = tk.Toplevel(self.root)
         dialog.title("Find peers")
         dialog.transient(self.root)
@@ -561,12 +637,103 @@ class Gui:
             selection = peers.curselection()
             peer = addresses[selection[0]] if selection and selection[0] < len(addresses) else address.get().strip()
             if peer:
-                self.sync.connect(peer)
-                self.status.config(text=f"●  Connecting to {peer} · TCP", fg=ACCENT)
+                self.status.config(text=f"●  Reading notes from {peer}", fg=ACCENT)
+                self.sync.connect(peer, on_result=lambda source, notes, error:
+                                  self.root.after(0, lambda: self.show_peer_notes(source, notes, error)))
                 dialog.destroy()
 
-        tk.Button(dialog, text="Connect", command=connect_selected, bg=ACCENT, fg=BG,
+        tk.Button(dialog, text="List peer notes", command=connect_selected, bg=ACCENT, fg=BG,
                   relief="flat", padx=12).pack(anchor="e", padx=14, pady=(4, 14))
+
+    def show_peer_notes(self, source, notes, error=None):
+        tk = self.tk
+        self.status.config(text=(f"●  Could not read notes from {source}" if error else
+                                f"●  Listed notes from {source}"),
+                           fg=PEER_OLDER if error else ACCENT)
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Peer notes")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=PANEL)
+        dialog.geometry("560x460")
+        tk.Label(dialog, text=f"Notes from {source}", bg=PANEL, fg=FG,
+                 font=("monospace", 13, "bold")).pack(anchor="w", padx=16, pady=(16, 8))
+        rows = tk.Frame(dialog, bg=PANEL)
+        rows.pack(fill="both", expand=True, padx=12, pady=8)
+        if error:
+            tk.Label(rows, text=f"Could not read peer notes: {error}", bg=PANEL,
+                     fg=PEER_OLDER, anchor="w", justify="left", wraplength=500).pack(fill="x")
+        else:
+            local = {note["id"]: note for note in self.store.all()}
+            active_notes = [note for note in notes if not note.get("deleted")]
+            for note in sorted(active_notes, key=lambda item: item.get("updated", ""), reverse=True):
+                status, color = peer_note_status(local.get(note["id"]), note)
+                row = tk.Frame(rows, bg=FIELD, padx=10, pady=8)
+                row.pack(fill="x", pady=3)
+                details = tk.Frame(row, bg=FIELD)
+                details.pack(side="left", fill="both", expand=True)
+                title_label = tk.Label(details, text=note.get("title") or "Untitled", bg=FIELD, fg=color,
+                                       font=("monospace", 11, "bold"), anchor="w")
+                title_label.pack(fill="x")
+                detail_label = tk.Label(
+                    details,
+                    text=f"{status} · Updated {note.get('updated', '')[:19]} UTC\nSource address: {source}",
+                    bg=FIELD, fg=MUTED, justify="left", anchor="w", wraplength=390)
+                detail_label.pack(fill="x")
+                action = tk.Button(row, text="Update" if status in ("Peer newer", "New on peer") else "Hide",
+                                   bg=ACCENT if status in ("Peer newer", "New on peer") else PANEL,
+                                   fg=BG if status in ("Peer newer", "New on peer") else FG,
+                                   relief="flat", padx=10)
+                action.pack(side="right", padx=(10, 0))
+
+                def apply_update_result(source_value, note_id, changed, remote_note, error,
+                                        row=row, action=action, title_label=title_label,
+                                        detail_label=detail_label):
+                    stored = next((item for item in self.store.all()
+                                   if item["id"] == note_id), None)
+                    current = stored if stored and not stored["deleted"] else None
+                    status_now, color_now = peer_note_status(stored, remote_note or {})
+                    if changed:
+                        detail_label.config(
+                            text=f"Updated from peer · {remote_note.get('updated', '')[:19]} UTC\n"
+                                 f"Source address: {source_value}")
+                        title_label.config(fg=MUTED)
+                        action.config(text="Hide", state="normal", bg=PANEL, fg=FG)
+                        if self.selected == note_id:
+                            self.editing = False
+                            self.select(current)
+                    elif remote_note and status_now not in ("Peer newer", "New on peer"):
+                        detail_label.config(text=f"{status_now} · {error or ''}\nSource address: {source_value}")
+                        title_label.config(fg=color_now)
+                        action.config(text="Hide", state="normal", bg=PANEL, fg=FG)
+                    else:
+                        detail_label.config(text=f"{error or 'Update failed'}\nSource address: {source_value}")
+                        action.config(text="Update", state="normal", bg=ACCENT, fg=BG)
+
+                def row_action(note_id=note["id"], row=row, action=action,
+                               title_label=title_label, detail_label=detail_label,
+                               apply=apply_update_result):
+                    if action.cget("text") == "Hide":
+                        row.destroy()
+                        return
+
+                    action.config(text="Updating…", state="disabled")
+
+                    def received(source_value, received_id, changed, remote_note, error):
+                        self.root.after(0, lambda: apply(
+                            source_value, received_id, changed, remote_note, error,
+                            row, action, title_label, detail_label))
+
+                    self.sync.update_note_from_peer(source, note_id, received)
+
+                action.config(command=row_action)
+            if not active_notes:
+                tk.Label(rows, text="No active notes on this peer.", bg=PANEL,
+                         fg=MUTED).pack(anchor="w")
+        actions = tk.Frame(dialog, bg=PANEL)
+        actions.pack(fill="x", padx=14, pady=(4, 14))
+        tk.Button(actions, text="Close", command=dialog.destroy, bg=FIELD, fg=FG,
+                  relief="flat", padx=12).pack(side="right")
 
     def open_firewall_panel(self):
         import subprocess
@@ -637,10 +804,85 @@ class Gui:
     def run(self): self.root.mainloop()
 
 
-def tui(store, sync):
+def tui(store, sync, initial_peer=None):
     import curses
     def draw(stdscr):
         curses.curs_set(1); curses.use_default_colors(); stdscr.keypad(True)
+        colored = curses.has_colors()
+        if colored:
+            curses.start_color()
+            try:
+                curses.init_pair(1, curses.COLOR_YELLOW, -1)
+                curses.init_pair(2, curses.COLOR_BLUE, -1)
+            except curses.error:
+                colored = False
+        h, w = stdscr.getmaxyx()
+
+        def review_peer(stdscr, source, remote_notes):
+            local = {note["id"]: note for note in store.all()}
+            visible = sorted((note for note in remote_notes if not note.get("deleted")),
+                             key=lambda item: item.get("updated", ""), reverse=True)
+            selected_remote = 0
+            while True:
+                stdscr.erase()
+                stdscr.addnstr(0,0,"Peer notes · orange older · blue newer · U update · H hide · Esc back",
+                               max(1,w-1),curses.A_BOLD)
+                stdscr.addnstr(1,0,f"Source address: {source}",max(1,w-1),curses.A_DIM)
+                for note_i,note in enumerate(visible[:max(0,h-5)]):
+                    state, color = peer_note_status(local.get(note["id"]), note)
+                    attr = (curses.color_pair(2) if color == PEER_NEWER else
+                            curses.color_pair(1) if color == PEER_OLDER else curses.A_DIM) if colored else curses.A_NORMAL
+                    label=f"{note.get('title') or 'Untitled'} · {state} · {note.get('updated','')[:19]} UTC · {source}"
+                    if note_i == selected_remote:
+                        attr |= curses.A_REVERSE
+                    stdscr.addnstr(note_i+3,0,label,max(1,w-1),attr)
+                if not visible:
+                    stdscr.addnstr(3,0,"No active notes on this peer.",max(1,w-1),curses.A_DIM)
+                stdscr.addnstr(h-1,0,"↑↓ select · U update newer · H hide row · Esc back",max(1,w-1),curses.A_DIM)
+                stdscr.refresh(); review_key=stdscr.getch()
+                if review_key in (27,ord('q')): break
+                if review_key in (curses.KEY_UP,ord('k')) and visible:
+                    selected_remote = max(0, selected_remote - 1)
+                    continue
+                if review_key in (curses.KEY_DOWN,ord('j')) and visible:
+                    selected_remote = min(len(visible) - 1, selected_remote + 1)
+                    continue
+                if review_key in (ord('h'),ord('H')) and visible:
+                    visible.pop(selected_remote)
+                    selected_remote = min(selected_remote, max(0, len(visible) - 1))
+                    continue
+                if review_key in (ord('u'),ord('U')) and visible:
+                    remote = visible[selected_remote]
+                    local_note = local.get(remote["id"])
+                    state, _ = peer_note_status(local_note, remote)
+                    if state not in ("Peer newer", "New on peer"):
+                        continue
+                    try:
+                        source, latest = sync.fetch_peer_note_now(source, remote["id"])
+                        if latest and peer_note_status(local.get(latest["id"]), latest)[0] in ("Peer newer", "New on peer"):
+                            if store.put(latest):
+                                local[latest["id"]] = latest
+                                visible[selected_remote] = latest
+                                stdscr.addnstr(h-2,0,f"Updated {latest.get('title') or 'note'} from peer",
+                                               max(1,w-1),curses.A_DIM)
+                            else:
+                                stdscr.addnstr(h-2,0,"Local copy is already as new or newer",
+                                               max(1,w-1),curses.A_DIM)
+                        else:
+                            stdscr.addnstr(h-2,0,"Peer copy is no longer newer",
+                                           max(1,w-1),curses.A_DIM)
+                    except (OSError, ValueError, TypeError) as exc:
+                        stdscr.addnstr(h-2,0,f"Could not update note: {exc}",max(1,w-1),curses.A_DIM)
+                    stdscr.refresh(); time.sleep(1)
+                    continue
+
+        if initial_peer:
+            try:
+                source, remote_notes = sync.fetch_peer_now(initial_peer)
+                review_peer(stdscr, source, remote_notes)
+            except (OSError, ValueError, TypeError) as exc:
+                stdscr.addnstr(0,0,f"Could not read peer notes: {exc}",max(1,w-1),curses.A_DIM)
+                stdscr.refresh(); time.sleep(1)
         idx = -1; notes = []
         while True:
             notes = sorted((n for n in store.all() if not n["deleted"]), key=lambda n:n["updated"], reverse=True)
@@ -665,12 +907,12 @@ def tui(store, sync):
             else:
                 stdscr.addnstr(2,split+2,"No note selected",max(1,w-split-4),curses.A_DIM)
             peer_count = len(sync.discovered_peers())
-            stdscr.addnstr(h-2,0,f"n new  e edit  d delete  ↑↓ select  p peers ({peer_count})  q quit  ·  Ctrl+S sync",max(1,w-1),curses.A_DIM)
+            stdscr.addnstr(h-2,0,f"n new  e edit  d delete  ↑↓ select  p peer notes ({peer_count})  q quit",max(1,w-1),curses.A_DIM)
             try: stdscr.refresh(); key=stdscr.getch()
             except curses.error: continue
             if key in (ord('q'), 27): break
             if key in (ord('n'),ord('N')):
-                n=store.create(); sync.broadcast(); notes.append(n); idx=len(notes)-1
+                n=store.create(); notes.append(n); idx=len(notes)-1
             elif key in (curses.KEY_UP,ord('k')) and notes: idx=max(0,idx-1)
             elif key in (curses.KEY_DOWN,ord('j')) and notes: idx=min(len(notes)-1,idx+1)
             elif key in (ord('p'),ord('P')):
@@ -679,7 +921,7 @@ def tui(store, sync):
                     peer_idx=0
                     while True:
                         stdscr.erase()
-                        stdscr.addnstr(0,0,"Connect to a discovered peer · ↑↓ select · Enter connect · Esc cancel",max(1,w-1),curses.A_BOLD)
+                        stdscr.addnstr(0,0,"Choose peer to list notes · ↑↓ select · Enter view · Esc cancel",max(1,w-1),curses.A_BOLD)
                         for peer_i,peer in enumerate(peers[:max(1,h-2)]):
                             label=f"{peer['name']}  ·  {peer['host']}:{peer['port']}"
                             stdscr.addnstr(peer_i+2,1,label,max(1,w-2),curses.A_REVERSE if peer_i==peer_idx else 0)
@@ -689,13 +931,19 @@ def tui(store, sync):
                         elif peer_key in (curses.KEY_DOWN,ord('j')): peer_idx=min(min(len(peers),max(1,h-2))-1,peer_idx+1)
                         elif peer_key in (10,13,curses.KEY_ENTER):
                             peer=peers[peer_idx]
-                            sync.connect(f"{peer['host']}:{peer['port']}")
+                            address=f"{peer['host']}:{peer['port']}"
+                            try:
+                                source, remote_notes = sync.fetch_peer_now(address)
+                                review_peer(stdscr, source, remote_notes)
+                            except (OSError, ValueError, TypeError) as exc:
+                                stdscr.addnstr(h-1,0,f"Could not read peer notes: {exc}",max(1,w-1),curses.A_DIM)
+                                stdscr.refresh(); time.sleep(1)
                             break
                 else:
                     stdscr.addnstr(h-1,0,"No peers discovered yet",max(1,w-1),curses.A_DIM)
                     stdscr.refresh(); time.sleep(1)
             elif key in (ord('d'),ord('D')) and 0 <= idx < len(notes):
-                n=notes[idx]; n.update(deleted=1,updated=utc_now()); store.put(n); sync.broadcast()
+                n=notes[idx]; n.update(deleted=1,updated=utc_now()); store.put(n)
                 idx=-1
             elif key in (ord('e'),ord('E')) and 0 <= idx < len(notes):
                 n=notes[idx]
@@ -703,8 +951,7 @@ def tui(store, sync):
                 stdscr.addstr(h-1,0,"Body: "); curses.echo(); body=stdscr.getstr(h-1,6,max(1,w-7)).decode(errors="replace"); curses.noecho()
                 title = title or n["title"]
                 if (title, body) != (n["title"], n["body"]):
-                    n.update(title=title,body=body,updated=utc_now()); store.put(n); sync.broadcast()
-            elif key == 19: sync.broadcast()
+                    n.update(title=title,body=body,updated=utc_now()); store.put(n)
     curses.wrapper(draw)
 
 
@@ -772,7 +1019,7 @@ def main():
     parser=argparse.ArgumentParser(description="Notering peer-to-peer notes")
     parser.add_argument("--tui",action="store_true",help="open terminal interface")
     parser.add_argument("--listen",type=int,default=47473,help="peer sync port")
-    parser.add_argument("--peer",help="connect to host[:port]")
+    parser.add_argument("--peer",help="list notes from host[:port] without syncing")
     parser.add_argument("--firewall-helper",choices=("allow", "remove"),help=argparse.SUPPRESS)
     parser.add_argument("--firewall-port",type=int,default=47473,help=argparse.SUPPRESS)
     args=parser.parse_args()
@@ -783,12 +1030,15 @@ def main():
     store=Store(); sync=Sync(store)
     try: sync.listen(port=args.listen)
     except OSError: pass
-    if args.peer: sync.connect(args.peer)
     if args.tui:
-        tui(store,sync)
+        tui(store,sync,args.peer)
     elif sys.platform.startswith("linux"):
-        importlib.import_module("notering_gtk").run(store, sync)
+        importlib.import_module("notering_gtk").run(store, sync, args.peer)
     else:
-        Gui(store,sync).run()
+        app = Gui(store,sync)
+        if args.peer:
+            sync.connect(args.peer, on_result=lambda source, notes, error:
+                         app.root.after(0, lambda: app.show_peer_notes(source, notes, error)))
+        app.run()
 
 if __name__ == "__main__": raise SystemExit(main())

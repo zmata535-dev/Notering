@@ -10,7 +10,8 @@ gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango
 
 from notering import (ACCENT, BG, DEFAULT_NOTE_COLOR, FIELD, FG, MUTED, NOTE_COLOR_PRESETS,
-                      PANEL, clock_header_text, note_text_colors, utc_now)
+                      PEER_NEWER, PEER_OLDER, PANEL, clock_header_text,
+                      note_text_colors, peer_note_status, utc_now)
 
 
 PALETTE_CSS = "\n".join(
@@ -33,6 +34,9 @@ window {{ background: {BG}; color: {FG}; font-family: monospace; font-size: 10pt
 .muted {{ color: {MUTED}; }}
 .app-title {{ font-size: 18pt; font-weight: bold; }}
 .status {{ color: {MUTED}; padding: 6px 2px; }}
+.empty-state {{ color: {MUTED}; font-size: 18pt; font-weight: bold; text-shadow: 1px 1px 2px #000000; padding: 24px; }}
+.peer-older {{ color: #f4a261; }}
+.peer-newer {{ color: #69aefc; }}
 .online {{ color: #a6d189; }}
 entry, textview {{
   background: {FIELD}; color: {FG}; border: 1px solid transparent;
@@ -142,7 +146,19 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.body_buffer = self.body_input.get_buffer()
         self.body_buffer.connect("changed", self._schedule_save)
         text_scroll.set_child(self.body_input)
-        self.editor.append(text_scroll)
+        body_overlay = Gtk.Overlay()
+        body_overlay.set_child(text_scroll)
+        self.empty_state = Gtk.Label(
+            label="Select one of the notes or create a new one with + New")
+        self.empty_state.add_css_class("empty-state")
+        self.empty_state.set_wrap(True)
+        self.empty_state.set_justify(Gtk.Justification.CENTER)
+        self.empty_state.set_halign(Gtk.Align.CENTER)
+        self.empty_state.set_valign(Gtk.Align.CENTER)
+        self.empty_state.set_can_target(False)
+        body_overlay.add_overlay(self.empty_state)
+        body_overlay.set_vexpand(True)
+        self.editor.append(body_overlay)
 
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.timestamp = Gtk.Label(label="")
@@ -259,7 +275,6 @@ class NoteringWindow(Gtk.ApplicationWindow):
         if self.store.put(note):
             self._apply_note_colors(color)
             self.timestamp.set_label(f"Updated {note['updated']} · UTC")
-            self.sync.broadcast()
             self.palette_button.get_popover().popdown()
             self.refresh()
 
@@ -268,6 +283,7 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self.body_input.set_sensitive(enabled)
         self.edit_button.set_sensitive(enabled)
         self.palette_button.set_sensitive(enabled)
+        self.empty_state.set_visible(not enabled)
         if not enabled:
             self.editing = False
             self.loading = True
@@ -330,7 +346,6 @@ class NoteringWindow(Gtk.ApplicationWindow):
         note.update(title=title, body=body, updated=utc_now())
         if self.store.put(note):
             self.timestamp.set_label(f"Updated {note['updated']} · UTC")
-            self.sync.broadcast()
             self.refresh()
 
     def toggle_edit(self, *_):
@@ -354,7 +369,6 @@ class NoteringWindow(Gtk.ApplicationWindow):
         self._cancel_save()
         self.save()
         note = self.store.create()
-        self.sync.broadcast()
         self.select_note(note, refresh=False)
         self.toggle_edit()
         self.refresh()
@@ -367,16 +381,17 @@ class NoteringWindow(Gtk.ApplicationWindow):
         if note:
             note.update(deleted=1, updated=utc_now())
             self.store.put(note)
-            self.sync.broadcast()
         self.selected = None
         self._set_editor_enabled(False)
         self.refresh()
 
     def connect_peer(self, *_):
+        if self.editing:
+            self.toggle_edit()
         dialog = Gtk.Dialog(title="Connect peer", transient_for=self, modal=True)
         dialog.set_default_size(380, -1)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Connect", Gtk.ResponseType.OK)
+        dialog.add_button("List peer notes", Gtk.ResponseType.OK)
         content = dialog.get_content_area()
         content.set_spacing(8)
         content.set_margin_top(16)
@@ -426,9 +441,98 @@ class NoteringWindow(Gtk.ApplicationWindow):
         address.grab_focus()
 
     def _connect_to_peer(self, peer, dialog):
-        self.sync.connect(peer)
-        self.status.set_label(f"●  Connecting to {peer} · TCP")
+        self.status.set_label(f"●  Reading notes from {peer}")
+        self.sync.connect(peer, on_result=lambda source, notes, error:
+                          GLib.idle_add(self.show_peer_notes, source, notes, error))
         dialog.destroy()
+
+    def show_peer_notes(self, source, notes, error=None):
+        self.status.set_label((f"●  Could not read notes from {source}" if error else
+                               f"●  Listed notes from {source}"))
+        dialog = Gtk.Dialog(title="Peer notes", transient_for=self, modal=True)
+        dialog.set_default_size(540, 460)
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        content = dialog.get_content_area()
+        content.set_spacing(8)
+        content.set_margin_top(14)
+        content.set_margin_bottom(14)
+        content.set_margin_start(14)
+        content.set_margin_end(14)
+        content.append(Gtk.Label(label=f"Notes from {source}", xalign=0))
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_child(rows)
+        content.append(scroll)
+        if error:
+            label = Gtk.Label(label=f"Could not read peer notes: {error}", xalign=0)
+            label.add_css_class("peer-older")
+            rows.append(label)
+        else:
+            local = {note["id"]: note for note in self.store.all()}
+            active_notes = [note for note in notes if not note.get("deleted")]
+            for note in sorted(active_notes, key=lambda item: item.get("updated", ""), reverse=True):
+                status, style = peer_note_status(local.get(note["id"]), note)
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                label = Gtk.Label(
+                    label=f"{note.get('title') or 'Untitled'} · {status}\n"
+                          f"Updated {note.get('updated', '')[:19]} UTC · Source address: {source}",
+                    xalign=0, wrap=True, hexpand=True)
+                label.add_css_class("peer-older" if style == PEER_OLDER else
+                                    "peer-newer" if style == PEER_NEWER else "muted")
+                action = Gtk.Button(label="Update" if status in ("Peer newer", "New on peer") else "Hide")
+                rows.append(row)
+                row.append(label)
+                row.append(action)
+
+                def finish(source_value, note_id, changed, remote_note, error,
+                           note_label=label, update_button=action):
+                    stored = next((item for item in self.store.all()
+                                   if item["id"] == note_id), None)
+                    current = stored if stored and not stored["deleted"] else None
+                    status_now, style_now = peer_note_status(stored, remote_note or {})
+                    if changed:
+                        note_label.set_label(
+                            f"{remote_note.get('title') or 'Untitled'} · Updated from peer\n"
+                            f"Updated {remote_note.get('updated', '')[:19]} UTC · Source address: {source_value}")
+                        note_label.remove_css_class("peer-newer")
+                        note_label.add_css_class("muted")
+                        update_button.set_label("Hide")
+                        if self.selected == note_id:
+                            self.select_note(current)
+                    elif remote_note and status_now not in ("Peer newer", "New on peer"):
+                        note_label.set_label(
+                            f"{remote_note.get('title') or 'Untitled'} · {status_now}\n"
+                            f"{error or ''} · Source address: {source_value}")
+                        note_label.remove_css_class("peer-newer")
+                        note_label.remove_css_class("peer-older")
+                        note_label.add_css_class("peer-older" if style_now == PEER_OLDER else "muted")
+                        update_button.set_label("Hide")
+                    else:
+                        note_label.set_label(f"Update failed: {error or 'unknown error'} · Source address: {source_value}")
+                        update_button.set_label("Update")
+                        update_button.set_sensitive(True)
+                    return GLib.SOURCE_REMOVE
+
+                def row_action(_button, note_id=note["id"], row=row, update_button=action,
+                               finish_update=finish):
+                    if update_button.get_label() == "Hide":
+                        rows.remove(row)
+                        return
+                    update_button.set_label("Updating…")
+                    update_button.set_sensitive(False)
+                    self.sync.update_note_from_peer(
+                        source, note_id,
+                        on_result=lambda source_value, received_id, changed, remote_note, failure:
+                        GLib.idle_add(finish_update, source_value, received_id,
+                                      changed, remote_note, failure))
+
+                action.connect("clicked", row_action)
+            if not active_notes:
+                rows.append(Gtk.Label(label="No active notes on this peer.", xalign=0))
+
+        dialog.connect("response", lambda *_: dialog.destroy())
+        dialog.present()
 
     def _close_request(self, *_):
         self._cancel_save()
@@ -436,12 +540,15 @@ class NoteringWindow(Gtk.ApplicationWindow):
         return False
 
 
-def run(store, sync):
+def run(store, sync, initial_peer=None):
     application = Gtk.Application(application_id="org.notering.Notering")
 
     def activate(app):
         window = NoteringWindow(app, store, sync)
         window.present()
+        if initial_peer:
+            sync.connect(initial_peer, on_result=lambda source, notes, error:
+                         GLib.idle_add(window.show_peer_notes, source, notes, error))
 
     application.connect("activate", activate)
     return application.run([])

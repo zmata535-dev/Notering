@@ -25,9 +25,9 @@ Android uses the Kivy interface in `notering_android.py`; `android/buildozer.spe
 
 ## Peer sync
 
-Desktop and Android apps automatically discover running Notering peers on the same local network. Choose a discovered peer in **Connect peer** to start syncing, or enter an address manually. The terminal interface lists discovered peers with `p` and exits with `q`. Discovery advertises only the device name and TCP port over local-network multicast and broadcast; notes sync only after you connect. Discovery uses UDP port `47474`, and sync uses TCP port `47473` by default.
+Desktop and Android apps automatically discover running Notering peers on the same local network. Choose a discovered peer or enter an address to view its notes without merging them. The comparison list shows each note's source address, marks newer peer copies blue and older copies orange, and offers **Update** for newer copies or **Hide** for older or matching copies. Update imports only that note into your local database; peers do not exchange notes automatically. The terminal interface lists peers with `p`, views their notes with Enter, imports a newer note with `u`, and hides a row with `h`. Discovery advertises only the device name and TCP port over local-network multicast and broadcast. Discovery uses UDP port `47474`, and note-list requests use TCP port `47473` by default.
 
-You can also pass a peer address in the terminal:
+You can open the peer note comparison directly with an address:
 
 ```sh
 python3 notering.py --peer 192.168.1.42:47473
