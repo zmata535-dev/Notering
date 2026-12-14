@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib
 import json
 import os
 import socket
 import socketserver
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -135,11 +137,15 @@ class PeerHandler(socketserver.StreamRequestHandler):
             line = self.rfile.readline(8_000_001)
             packet = json.loads(line)
             if packet.get("type") != "notering-sync" or packet.get("version") != 1: return
-            notes = self.server.store.all()
-            if packet.get("mode") == "get":
+            mode = packet.get("mode")
+            if mode == "ping":
+                notes = []
+            else:
+                notes = self.server.store.all()
+            if mode == "get":
                 note_id = packet.get("id")
                 notes = [note for note in notes if note["id"] == note_id]
-            else:
+            elif mode != "ping":
                 notes = [{key: note[key] for key in
                           ("id", "title", "updated", "deleted", "origin", "color")}
                          for note in notes]
@@ -161,8 +167,12 @@ class Sync:
         self.remote_notes = {}
         self.instance_id = uuid.uuid4().hex
         self._discovered = {}
+        self._announced = {}
+        self._last_probe = {}
         self._discovery_lock = threading.Lock()
         self._discovery_thread = None
+        self._probe_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="notering-peer-probe")
 
     def listen(self, host="0.0.0.0", port=47473):
         if not self.server:
@@ -207,30 +217,124 @@ class Sync:
                 packet = json.dumps({"type": "notering-discovery", "version": 1,
                                      "id": self.instance_id, "name": socket.gethostname(),
                                      "port": port}, separators=(",", ":")).encode()
-                for destination in (self.DISCOVERY_GROUP, "255.255.255.255"):
-                    try: sock.sendto(packet, (destination, self.DISCOVERY_PORT))
-                    except OSError: pass
+                interfaces = self._ipv4_interfaces()
+                sent = False
+                for address, broadcast in interfaces:
+                    sender = None
+                    try:
+                        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM,
+                                               socket.IPPROTO_UDP)
+                        sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                                          socket.inet_aton(address))
+                        sender.bind((address, 0))
+                        sender.sendto(packet, (self.DISCOVERY_GROUP, self.DISCOVERY_PORT))
+                        sender.sendto(packet, (broadcast or "255.255.255.255",
+                                               self.DISCOVERY_PORT))
+                        sent = True
+                    except OSError:
+                        pass
+                    finally:
+                        if sender:
+                            sender.close()
+                if not sent:
+                    for destination in (self.DISCOVERY_GROUP, "255.255.255.255"):
+                        try: sock.sendto(packet, (destination, self.DISCOVERY_PORT))
+                        except OSError: pass
                 next_announce = now + 3
             try:
                 packet, address = sock.recvfrom(2048)
                 peer = json.loads(packet)
                 peer_port = int(peer.get("port", 0))
                 if (peer.get("type") == "notering-discovery" and peer.get("version") == 1
-                        and peer.get("id") != self.instance_id and 1 <= peer_port <= 65535):
+                        and peer.get("id") and peer.get("id") != self.instance_id
+                        and 1 <= peer_port <= 65535):
                     key = (address[0], peer_port)
+                    seen = time.monotonic()
+                    should_probe = False
                     with self._discovery_lock:
                         name = str(peer.get("name") or address[0])[:128]
-                        self._discovered[key] = (name, time.monotonic())
+                        self._announced[key] = (name, seen)
+                        if seen - self._last_probe.get(key, 0) >= 4:
+                            self._last_probe[key] = seen
+                            should_probe = True
+                    if should_probe:
+                        self._probe_pool.submit(self._probe_peer, key, name, seen)
             except socket.timeout:
                 pass
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             with self._discovery_lock:
+                self._announced = {key: value for key, value in self._announced.items()
+                                   if now - value[1] < 12}
                 self._discovered = {key: value for key, value in self._discovered.items()
                                     if now - value[1] < 12}
+                self._last_probe = {key: value for key, value in self._last_probe.items()
+                                    if now - value < 60}
+
+    @staticmethod
+    def _ipv4_interfaces():
+        """Return local IPv4 addresses and subnet broadcast addresses."""
+        interfaces = {}
+        # getaddrinfo works on Windows, where fcntl is not available.
+        try:
+            for result in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                address = result[4][0]
+                if not address.startswith("127."):
+                    interfaces[address] = None
+        except OSError:
+            pass
+        # On Linux and Android, ioctl gives every configured address and netmask.
+        try:
+            import fcntl
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for _index, name in socket.if_nameindex():
+                    request = struct.pack("256s", name.encode("ascii")[:15])
+                    try:
+                        address_data = fcntl.ioctl(probe.fileno(), 0x8915, request)
+                        mask_data = fcntl.ioctl(probe.fileno(), 0x891B, request)
+                        address = socket.inet_ntoa(address_data[20:24])
+                        mask = socket.inet_ntoa(mask_data[20:24])
+                        if not address.startswith("127."):
+                            address_int = struct.unpack("!I", socket.inet_aton(address))[0]
+                            mask_int = struct.unpack("!I", socket.inet_aton(mask))[0]
+                            broadcast = socket.inet_ntoa(struct.pack(
+                                "!I", address_int | (~mask_int & 0xffffffff)))
+                            interfaces[address] = broadcast
+                    except OSError:
+                        continue
+            finally:
+                probe.close()
+        except (ImportError, OSError, AttributeError):
+            pass
+        return [(address, broadcast) for address, broadcast in interfaces.items()]
+
+    def _probe_peer(self, key, name, announced_at):
+        """Only publish a peer after it answers Notering's TCP protocol."""
+        host, port = key
+        try:
+            with socket.create_connection(key, timeout=1.5) as connection:
+                connection.settimeout(1.5)
+                request = json.dumps({"type": "notering-sync", "version": 1,
+                                      "mode": "ping"}, separators=(",", ":"))
+                connection.sendall(request.encode() + b"\n")
+                response = json.loads(connection.makefile("rb").readline(8_000_001))
+            if response.get("type") != "notering-sync" or response.get("version") != 1:
+                return
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        with self._discovery_lock:
+            current = self._announced.get(key)
+            if current and current[1] >= announced_at and time.monotonic() - current[1] < 12:
+                self._discovered[key] = (name, current[1])
 
     def discovered_peers(self):
         with self._discovery_lock:
+            now = time.monotonic()
+            self._discovered = {key: value for key, value in self._discovered.items()
+                                if now - value[1] < 12}
             peers = list(self._discovered.items())
         return [{"host": host, "port": port, "name": name}
                 for (host, port), (name, _seen) in sorted(peers)]
